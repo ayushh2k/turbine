@@ -43,7 +43,11 @@ export function LogVirtualList({
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const observer = new ResizeObserver(() => setViewportHeight(container.clientHeight));
+    const observer = new ResizeObserver(() => {
+      setViewportHeight(container.clientHeight);
+      // A hidden list reports position 0 and gets its real one back when it is shown.
+      setScrollTop(container.scrollTop);
+    });
     observer.observe(container);
     return () => observer.disconnect();
   }, []);
@@ -54,8 +58,10 @@ export function LogVirtualList({
     const container = containerRef.current;
     if (!autoScroll || !container) return;
     container.scrollTop = container.scrollHeight;
+    // The scroll event for this move must not look like the user scrolling up.
+    lastScrollTop.current = container.scrollTop;
     setScrollTop(container.scrollTop);
-  }, [entries.length, autoScroll]);
+  }, [entries.length, autoScroll, viewportHeight]);
 
   const handleScrollToBottom = useCallback(() => {
     const container = containerRef.current;
@@ -74,8 +80,8 @@ export function LogVirtualList({
     const isAtBottom = scrollHeight - scrollTop - clientHeight < ROW_HEIGHT;
 
     // Detect scroll direction
-    if (scrollTop < lastScrollTop.current) {
-      // Scrolling up — disable auto-scroll
+    if (scrollTop < lastScrollTop.current && !isAtBottom) {
+      // Scrolling up — disable auto-scroll. A list that got shorter stays at the bottom.
       if (autoScroll) {
         isUserScrolling.current = true;
         onAutoScrollChange(false);

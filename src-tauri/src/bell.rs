@@ -55,9 +55,8 @@ mod tests {
 
     fn rings(chunks: &[&[u8]]) -> bool {
         let mut scanner = BellScanner::default();
-        chunks
-            .iter()
-            .fold(false, |rang, chunk| scanner.rang_in(chunk) || rang)
+        // Every chunk has to be scanned, also after the first bell.
+        chunks.iter().filter(|chunk| scanner.rang_in(chunk)).count() > 0
     }
 
     #[test]

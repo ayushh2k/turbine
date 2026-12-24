@@ -56,6 +56,7 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
 }));
 
 import { useSwarmStore } from './swarmStore';
+import { usePtyStatusStore } from '../hooks/usePtyStatus';
 import { createDefaultPane, createDefaultWorkspace, useWorkspaceStore } from './workspaceStore';
 
 const store = () => useSwarmStore.getState();
@@ -332,6 +333,20 @@ describe('cancelling a run', () => {
     expect(calls('swarm_advance_run')).toHaveLength(0);
     expect(agentIn(run.id, agent.id)?.status).toBe('cancelled');
     expect(runStatus(run.id)).toBe('Failed');
+  });
+});
+
+describe('the pane of an agent that was stopped', () => {
+  const paneStatus = (paneId: string) => usePtyStatusStore.getState().statuses.get(paneId)?.status;
+
+  it.each([
+    ['Stop', (_runId: string, agentId: string) => store().killAgent(agentId)],
+    ['Cancel', (runId: string, _agentId: string) => store().cancelRun(runId)],
+  ])('no longer counts as running after %s', async (_name, end) => {
+    const { run, agent } = await startAgent();
+    usePtyStatusStore.getState().setStatus(agent.pane_id, 'running', null);
+    await end(run.id, agent.id);
+    expect(paneStatus(agent.pane_id)).toBe('errored');
   });
 });
 

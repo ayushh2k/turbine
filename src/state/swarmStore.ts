@@ -4,6 +4,7 @@ import { type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { SwarmRun, SwarmAgent, AgentStatus, MailboxMessage, SwarmStatus, WorkflowStep, Task, Workspace } from '../types';
 import { attachPtyConsumer, flushPtyOutput } from '../utils/ptyData';
+import { usePtyStatusStore } from '../hooks/usePtyStatus';
 import { useWorkspaceStore } from './workspaceStore';
 
 const OUTPUT_BUFFER_MAX = 10 * 1024; // 10KB rolling buffer per agent
@@ -164,7 +165,12 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
     updateAgents(ids, { status: 'cancelled', completed_at: new Date().toISOString() });
     try {
       const result = await end();
-      live.forEach((a) => unwatchOutput(a.pane_id));
+      const openPanes = new Set(agentPaneIds(useWorkspaceStore.getState().workspaces));
+      for (const { pane_id } of live) {
+        unwatchOutput(pane_id);
+        // The backend reports no exit for a process it was asked to end.
+        if (openPanes.has(pane_id)) usePtyStatusStore.getState().setStatus(pane_id, 'errored', null);
+      }
       return result;
     } catch (e) {
       live.forEach((a) => updateAgents([a.id], a));

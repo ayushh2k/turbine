@@ -8,7 +8,10 @@ export function isTerminalReport(data: string): boolean {
   return TERMINAL_REPORT.test(data);
 }
 
-/** Removes the markers that would let pasted text end the paste early and run as typed. */
+/**
+ * Removes the markers that would let pasted text end the paste early and run as typed.
+ * No escape character stays, or the pieces left over could form a new marker.
+ */
 export function stripPasteMarkers(text: string): string {
-  return text.replace(/\x1b\[20[01]~/g, '');
+  return text.replace(/\x1b(?:\[20[01]~)?/g, '');
 }

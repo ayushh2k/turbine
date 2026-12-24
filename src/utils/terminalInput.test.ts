@@ -34,4 +34,8 @@ describe('stripPasteMarkers', () => {
   it('removes markers hidden in the pasted text', () => {
     expect(stripPasteMarkers('safe\x1b[201~\nrm -rf x\n\x1b[200~')).toBe('safe\nrm -rf x\n');
   });
+
+  it('does not let a removed marker join the text around it into a new one', () => {
+    expect(stripPasteMarkers('safe\x1b[20\x1b[201~1~\nrm -rf x\n')).not.toContain('\x1b');
+  });
 });

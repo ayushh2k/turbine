@@ -339,7 +339,9 @@ fn pump_output(mut reader: Box<dyn Read + Send>, output: &PaneOutput, emit: impl
         match output.append(chunk) {
             Some(true) => emit(PtyEvent::DataReady),
             Some(false) => {}
-            None => return, // pane closed
+            // The pane was closed. Keep emptying the terminal, because a killed process
+            // cannot finish while its last output is still waiting to be read.
+            None => {}
         }
     }
 }
@@ -466,6 +468,9 @@ pub fn spawn_pty(
     if let Some(command) = &command {
         if cfg!(unix) {
             cmd.args(["-i", "-c", command]);
+            // Kiro and Amazon Q hook into interactive shells and replace them with a
+            // wrapper that always exits with 0. This tells the hook to stay out.
+            cmd.env("PROCESS_LAUNCHED_BY_Q", "1");
         } else {
             cmd.args(["/C", command]);
         }
@@ -658,16 +663,28 @@ pub fn pty_kill(pane_id: String, pty_state: State<'_, PtyManager>) -> Result<(),
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::mpsc::Receiver;
 
     const SOON: Duration = Duration::from_secs(5);
 
     fn run(manager: &PtyManager, pane_id: &str, command: &str) -> Receiver<PtyEvent> {
+        run_at_home(Path::new("/var/empty"), manager, pane_id, command)
+    }
+
+    /// The home folder decides which profile files the shell reads.
+    fn run_at_home(
+        home: &Path,
+        manager: &PtyManager,
+        pane_id: &str,
+        command: &str,
+    ) -> Receiver<PtyEvent> {
         let (tx, events) = mpsc::channel();
         let request = SpawnRequest {
             pane_id: pane_id.into(),
             shell: Some("/bin/sh".into()),
             command: Some(command.into()),
+            env: HashMap::from([("HOME".into(), home.to_string_lossy().into_owned())]),
             ..Default::default()
         };
         let spawned = spawn_pty(request, manager, move |event| {
@@ -773,6 +790,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_wrapper_in_the_profile_does_not_hide_the_exit_code() {
+        let home = tempfile::tempdir().unwrap();
+        // What the Kiro and Amazon Q hooks do in an interactive shell.
+        std::fs::write(
+            home.path().join(".profile"),
+            "[ -z \"$PROCESS_LAUNCHED_BY_Q\" ] && exec true\n",
+        )
+        .unwrap();
+        let manager = PtyManager::new();
+        let events = run_at_home(home.path(), &manager, "p", "exit 7");
+        assert_eq!(
+            wait_for_exit(&events),
+            Some(PtyEvent::Exit { exit_code: Some(7) })
+        );
+    }
+
+    #[test]
     fn output_printed_just_before_exit_can_still_be_read() {
         let manager = PtyManager::new();
         let events = run(&manager, "p", "echo last words");
@@ -825,6 +859,30 @@ mod tests {
             events.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         )));
+        assert!(eventually(|| Arc::strong_count(&output) == 1));
+    }
+
+    #[test]
+    fn closing_a_flooding_pane_with_unread_input_leaves_no_process_behind() {
+        let manager = PtyManager::new();
+        let _events = run(&manager, "p", "yes");
+        manager.write("p", vec![b'x'; 5600]).unwrap();
+        let (output, child) = {
+            let entries = manager.entries.lock().unwrap();
+            (
+                Arc::clone(&entries["p"].output),
+                Arc::clone(&entries["p"].child),
+            )
+        };
+        assert!(eventually(
+            || output.buf.lock().unwrap().len() >= OUTPUT_BUFFER_CAP
+        ));
+
+        manager.kill_by_pane_id("p").unwrap();
+
+        assert!(eventually(|| child
+            .try_lock()
+            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))))));
         assert!(eventually(|| Arc::strong_count(&output) == 1));
     }
 
