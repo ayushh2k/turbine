@@ -5,9 +5,10 @@ import { useWorkspaceStore, createDefaultPane } from './state/workspaceStore';
 import { useSwarmStore } from './state/swarmStore';
 import { useSettingsStore } from './state/settingsStore';
 import { applyTheme, getAllThemes } from './themes/themeEngine';
-import { findLeafIds, movePane, resizeAtPath, createCodeAndConsolePreset, createWebDevPreset, applyTemplate, splitHorizontal, splitVertical, closePane, navigatePane } from './state/layoutEngine';
+import { findLeafIds, movePane, resizeAtPath, createCodeAndConsolePreset, createWebDevPreset, splitHorizontal, splitVertical, navigatePane } from './state/layoutEngine';
+import { closePrompt, openPaneOfType, removePane, replaceWithTemplate, structureKey, type ClosePrompt, type CloseRequest } from './state/workspaceActions';
 import { useBroadcast } from './hooks/useBroadcast';
-import { usePtyStatusListener } from './hooks/usePtyStatus';
+import { usePtyStatusListener, usePtyStatusStore } from './hooks/usePtyStatus';
 import { usePtyAttentionListener } from './hooks/usePtyAttention';
 import { useAppStartup } from './hooks/useAppStartup';
 import { useWorkspaceKeybindings } from './hooks/useWorkspaceKeybindings';
@@ -20,7 +21,7 @@ import { SettingsPanel } from './components/settings/SettingsPanel';
 import { ActivityBar, type SidePanelId } from './components/layout/ActivityBar';
 import { SidePanel } from './components/layout/SidePanel';
 import { StatusBar } from './components/layout/StatusBar';
-import type { FileTreeEntry, PaneTemplate, PaneConfig } from './types';
+import type { FileTreeEntry, PaneTemplate, PaneConfig, Workspace } from './types';
 import type { RunTaskRequest } from './components/viewers/TaskBoard';
 import { deriveWorkspaceRoot } from './utils/workspaceRoots';
 import { getPaneTypeForPath } from './utils/mediaFiles';
@@ -29,6 +30,7 @@ import { UpdateNotification } from './components/overlays/UpdateNotification';
 import { NotificationCenter } from './components/overlays/NotificationCenter';
 import { SearchBar } from './components/overlays/SearchBar';
 import { BroadcastOverlay } from './components/terminal/BroadcastOverlay';
+import { CloseConfirmDialog } from './components/overlays/CloseConfirmDialog';
 import { ShortcutSheet } from './components/overlays/ShortcutSheet';
 import './App.css';
 
@@ -45,6 +47,12 @@ function replaceLeafPaneId(node: import('./types').LayoutNode, fromId: string, t
   };
 }
 
+function replaceWorkspace(workspace: Workspace) {
+  useWorkspaceStore.setState((s) => ({
+    workspaces: s.workspaces.map((w) => (w.id === workspace.id ? workspace : w)),
+  }));
+}
+
 function App() {
   const [showPalette, setShowPalette] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -56,43 +64,10 @@ function App() {
     setActivePanel((prev) => (prev === panel ? null : panel));
   }, []);
 
-  const handleHomeSelectType = useCallback((type: PaneConfig['type']) => {
-    setShowHome(false);
-    const state = useWorkspaceStore.getState();
-    const ws = state.workspaces.find(
-      (w) => w.id === state.activeWorkspaceId,
-    );
-
-    // No active workspace — create a new one with the selected pane type
-    if (!ws) {
-      const newWs = state.createWorkspace();
-      const paneId = newWs.panes[0]?.id;
-      if (paneId) {
-        useWorkspaceStore.setState((s) => ({
-          workspaces: s.workspaces.map((w) =>
-            w.id === newWs.id
-              ? { ...w, panes: w.panes.map((p) => (p.id === paneId ? { ...p, type } : p)) }
-              : w,
-          ),
-        }));
-      }
-      return;
-    }
-
-    const targetPaneId = ws.panes[0]?.id;
-    if (!targetPaneId) return;
-    useWorkspaceStore.setState((s) => ({
-      workspaces: s.workspaces.map((w) =>
-        w.id === ws.id
-          ? { ...w, panes: w.panes.map((p) => (p.id === targetPaneId ? { ...p, type } : p)) }
-          : w,
-      ),
-    }));
-  }, []);
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
+  const [pendingClose, setPendingClose] = useState<{ request: CloseRequest; prompt: ClosePrompt } | null>(null);
   const [projectFiles, setProjectFiles] = useState<FileTreeEntry[]>([]);
   const [fileIndexVersion, setFileIndexVersion] = useState(0);
-  const { handleContextMenu, menuElement: contextMenuElement } = useWorkspaceContextMenu();
 
   const {
     workspaces,
@@ -162,10 +137,29 @@ function App() {
     setShowHome(false);
   }, [activeWorkspaceId]);
 
+  // Also when the workspace behind Home is picked, which does not change the active one
+  const openWorkspace = useCallback(
+    (id: string) => {
+      switchWorkspace(id);
+      setShowHome(false);
+    },
+    [switchWorkspace],
+  );
+
+  // The workspace stays mounted behind Home, so keys must not reach its terminal
+  useEffect(() => {
+    const active = document.activeElement;
+    if (showHome && active instanceof HTMLElement && active.closest('.app__workspace-panel')) {
+      active.blur();
+    }
+  }, [showHome]);
+
   const lastFocusedByWsRef = useRef<Record<string, string>>({});
   useEffect(() => {
-    if (focusedPaneId && activeWorkspaceId) {
-      lastFocusedByWsRef.current[activeWorkspaceId] = focusedPaneId;
+    // Right after a switch the focused pane still belongs to the previous workspace
+    const ws = useWorkspaceStore.getState().workspaces.find((w) => w.id === activeWorkspaceId);
+    if (focusedPaneId && ws?.panes.some((p) => p.id === focusedPaneId)) {
+      lastFocusedByWsRef.current[ws.id] = focusedPaneId;
     }
   }, [focusedPaneId, activeWorkspaceId]);
 
@@ -192,14 +186,20 @@ function App() {
     }
   }, [activeWorkspace?.name, showHome]);
 
-  // Persist on changes (debounced)
+  // Persist on changes (debounced). A drag of a resize handle waits for its end; anything
+  // else is saved at once, because quitting does not wait for a pending save.
+  const savedStructureRef = useRef('');
   useEffect(() => {
+    const structure = structureKey(workspaces, activeWorkspaceId);
+    const delay = structure === savedStructureRef.current ? 2000 : 250;
     const timer = setTimeout(() => {
       useWorkspaceStore.setState({ _dirty: false });
-      persistAll().catch(() => {
+      persistAll().then(() => {
+        savedStructureRef.current = structure;
+      }).catch(() => {
         useWorkspaceStore.setState({ _dirty: true });
       });
-    }, 2000);
+    }, delay);
     return () => clearTimeout(timer);
   }, [workspaces, activeWorkspaceId, persistAll]);
 
@@ -286,32 +286,73 @@ function App() {
     [splitAndAddPanes],
   );
 
-  const handleClosePane = useCallback(
-    (paneId: string) => {
-      if (!activeWorkspace || !activeWorkspaceId) return;
+  const handleHomeSelectType = useCallback((type: PaneConfig['type']) => {
+    setShowHome(false);
+    const state = useWorkspaceStore.getState();
+    const ws =
+      state.workspaces.find((w) => w.id === state.activeWorkspaceId) ?? state.createWorkspace();
+    const next = openPaneOfType(ws, type, focusedPaneId);
+    replaceWorkspace(next.workspace);
+    setFocusedPaneId(next.paneId);
+  }, [focusedPaneId]);
 
-      // If this is the last pane, close the entire workspace tab
-      if (activeWorkspace.layout.type === 'leaf') {
-        deleteWorkspace(activeWorkspaceId);
+  const performClose = useCallback(
+    (request: CloseRequest) => {
+      const state = useWorkspaceStore.getState();
+      const ws = state.workspaces.find((w) => w.id === request.workspaceId);
+      if (!ws) return;
+
+      if (request.kind === 'template') {
+        const next = replaceWithTemplate(ws, request.template);
+        replaceWorkspace(next.workspace);
+        if (ws.id === state.activeWorkspaceId) setFocusedPaneId(next.paneId);
         return;
       }
 
-      const newLayout = closePane(activeWorkspace.layout, paneId);
-      const remainingIds = findLeafIds(newLayout);
-      useWorkspaceStore.setState((s) => ({
-        workspaces: s.workspaces.map((w) =>
-          w.id === activeWorkspaceId
-            ? { ...w, layout: newLayout, panes: w.panes.filter((p) => remainingIds.includes(p.id)) }
-            : w,
-        ),
-      }));
-      // Auto-focus the nearest remaining pane
-      if (paneId === focusedPaneId && remainingIds.length > 0) {
-        setFocusedPaneId(remainingIds[0]);
+      if (request.kind === 'pane') {
+        if (!findLeafIds(ws.layout).includes(request.paneId)) return;
+        // Closing the last pane closes the entire workspace tab
+        if (ws.layout.type === 'split') {
+          const next = removePane(ws, request.paneId);
+          replaceWorkspace(next.workspace);
+          setFocusedPaneId((current) => (current === request.paneId ? next.paneId : current));
+          return;
+        }
+      }
+
+      deleteWorkspace(ws.id);
+    },
+    [deleteWorkspace],
+  );
+
+  // Every way to close something comes through here, so each asks exactly once
+  const requestClose = useCallback(
+    (request: CloseRequest) => {
+      const ws = useWorkspaceStore.getState().workspaces.find((w) => w.id === request.workspaceId);
+      const { statuses } = usePtyStatusStore.getState();
+      const prompt = ws && closePrompt(request, ws, (id) => statuses.get(id)?.status === 'running');
+      if (prompt) {
+        setPendingClose({ request, prompt });
+      } else {
+        performClose(request);
       }
     },
-    [activeWorkspace, activeWorkspaceId, focusedPaneId, deleteWorkspace],
+    [performClose],
   );
+
+  const handleClosePane = useCallback(
+    (paneId: string) => {
+      if (activeWorkspaceId) requestClose({ kind: 'pane', workspaceId: activeWorkspaceId, paneId });
+    },
+    [activeWorkspaceId, requestClose],
+  );
+
+  const handleCloseWorkspace = useCallback(
+    (workspaceId: string) => requestClose({ kind: 'workspace', workspaceId }),
+    [requestClose],
+  );
+
+  const { handleContextMenu, menuElement: contextMenuElement } = useWorkspaceContextMenu(handleCloseWorkspace);
 
   const handleResize = useCallback(
     (path: number[], delta: number) => {
@@ -332,22 +373,9 @@ function App() {
   // Apply a pane layout template
   const handleApplyTemplate = useCallback(
     (template: PaneTemplate) => {
-      if (!activeWorkspace || !activeWorkspaceId) return;
-      const newLayout = applyTemplate(template);
-      const newPaneIds = findLeafIds(newLayout);
-      const newPanes = newPaneIds.map((id) => ({
-        ...createDefaultPane(activeWorkspaceId),
-        id,
-      }));
-      useWorkspaceStore.setState((s) => ({
-        workspaces: s.workspaces.map((w) =>
-          w.id === activeWorkspaceId
-            ? { ...w, layout: newLayout, panes: newPanes }
-            : w,
-        ),
-      }));
+      if (activeWorkspaceId) requestClose({ kind: 'template', workspaceId: activeWorkspaceId, template });
     },
-    [activeWorkspace, activeWorkspaceId],
+    [activeWorkspaceId, requestClose],
   );
 
   // Run an agent CLI command for a task — creates a new terminal pane and executes the command
@@ -598,7 +626,7 @@ function App() {
     activeWorkspace,
     focusedPaneId,
     createWorkspace,
-    switchWorkspace,
+    switchWorkspace: openWorkspace,
     handleClosePane,
     handleSplitH,
     handleSplitV,
@@ -631,7 +659,7 @@ function App() {
         category: 'Workspace',
         shortcut: i < 9 ? `Ctrl+${i + 1}` : undefined,
         type: 'command',
-        handler: () => switchWorkspace(ws.id),
+        handler: () => openWorkspace(ws.id),
       });
     }
 
@@ -808,7 +836,9 @@ function App() {
     }
 
     return actions;
-  }, [workspaces, focusedPaneId, activeWorkspace, activeWorkspaceId, createWorkspace, switchWorkspace, handleSplitH, handleSplitV, handleClosePane, handleApplyTemplate, toggleBroadcast, projectFiles, handleOpenFile, handleRefreshProjectFiles]);
+  }, [workspaces, focusedPaneId, activeWorkspace, activeWorkspaceId, createWorkspace, openWorkspace, handleSplitH, handleSplitV, handleClosePane, handleApplyTemplate, toggleBroadcast, projectFiles, handleOpenFile, handleRefreshProjectFiles]);
+
+  const homeVisible = showHome || workspaces.length === 0;
 
   if (loading) {
     return (
@@ -831,6 +861,8 @@ function App() {
           <TabBar
             onContextMenu={handleContextMenu}
             onApplyTemplate={handleApplyTemplate}
+            onSelectWorkspace={openWorkspace}
+            onCloseWorkspace={handleCloseWorkspace}
             homeActive={showHome}
             onHomeClick={() => setShowHome(true)}
           />
@@ -855,7 +887,7 @@ function App() {
             onRunTask={handleRunTaskCommand}
           />
           <div className="app__workspace">
-            {showHome || workspaces.length === 0 ? (
+            {homeVisible && (
               <HomeScreen
                 paneId="__home__"
                 workspaceId={activeWorkspaceId ?? ''}
@@ -863,35 +895,34 @@ function App() {
                 onOpenPalette={() => setShowPalette(true)}
                 onSelectType={handleHomeSelectType}
               />
-            ) : (
-              workspaces.map((workspace) => (
-                <div
-                  key={workspace.id}
-                  className={[
-                    'app__workspace-panel',
-                    workspace.id === activeWorkspaceId ? 'app__workspace-panel--active' : '',
-                  ].filter(Boolean).join(' ')}
-                >
-                  <PaneContainer
-                    layout={workspace.layout}
-                    panes={workspace.panes}
-                    focusedPaneId={workspace.id === activeWorkspaceId ? focusedPaneId : null}
-                    onFocusPane={setFocusedPaneId}
-                    onResize={handleResize}
-                    onSplitH={handleSplitH}
-                    onSplitV={handleSplitV}
-                    onClosePane={handleClosePane}
-                    broadcastWrite={workspace.id === activeWorkspaceId ? activeBroadcastWrite : undefined}
-                    onPaneConfigChange={handlePaneConfigChange}
-                    onMovePane={handleMovePane}
-                    onRunTask={workspace.id === activeWorkspaceId ? handleRunTaskCommand : undefined}
-                    onDetachPane={workspace.id === activeWorkspaceId ? handleDetachPane : undefined}
-                    onOpenPalette={() => setShowPalette(true)}
-                    themeId={settings.theme}
-                  />
-                </div>
-              ))
             )}
+            {workspaces.map((workspace) => (
+              <div
+                key={workspace.id}
+                className={[
+                  'app__workspace-panel',
+                  workspace.id === activeWorkspaceId && !homeVisible ? 'app__workspace-panel--active' : '',
+                ].filter(Boolean).join(' ')}
+              >
+                <PaneContainer
+                  layout={workspace.layout}
+                  panes={workspace.panes}
+                  focusedPaneId={workspace.id === activeWorkspaceId && !homeVisible ? focusedPaneId : null}
+                  onFocusPane={setFocusedPaneId}
+                  onResize={handleResize}
+                  onSplitH={handleSplitH}
+                  onSplitV={handleSplitV}
+                  onClosePane={handleClosePane}
+                  broadcastWrite={workspace.id === activeWorkspaceId ? activeBroadcastWrite : undefined}
+                  onPaneConfigChange={handlePaneConfigChange}
+                  onMovePane={handleMovePane}
+                  onRunTask={workspace.id === activeWorkspaceId ? handleRunTaskCommand : undefined}
+                  onDetachPane={workspace.id === activeWorkspaceId ? handleDetachPane : undefined}
+                  onOpenPalette={() => setShowPalette(true)}
+                  themeId={settings.theme}
+                />
+              </div>
+            ))}
           </div>
         </main>
 
@@ -922,6 +953,16 @@ function App() {
         />
 
         {contextMenuElement}
+        {pendingClose && (
+          <CloseConfirmDialog
+            {...pendingClose.prompt}
+            onConfirm={() => {
+              setPendingClose(null);
+              performClose(pendingClose.request);
+            }}
+            onCancel={() => setPendingClose(null)}
+          />
+        )}
         <SearchBar />
         <UpdateNotification />
         <NotificationCenter />

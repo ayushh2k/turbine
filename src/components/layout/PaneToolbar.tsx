@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
 import './PaneToolbar.css';
 
 interface PaneToolbarProps {
@@ -27,19 +27,29 @@ export function PaneToolbar({
   const [visible, setVisible] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
 
-  const handleCommandChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const value = e.target.value.trim();
-      onStartupCommandChange?.(value || null);
-    },
-    [onStartupCommandChange],
-  );
+  // What is being typed. Null when the field shows the saved command.
+  const [draft, setDraft] = useState<string | null>(null);
+  const commandText = draft ?? startupCommand ?? '';
+
+  const saveCommand = () => {
+    if (draft === null) return;
+    setDraft(null);
+    onStartupCommandChange?.(draft.trim() || null);
+  };
+
+  const runCommand = () => {
+    const command = commandText.trim();
+    saveCommand();
+    if (command) onRunCommand?.(command);
+  };
 
   return (
     <div
       className="pane-toolbar-trigger"
       onMouseEnter={() => setVisible(true)}
       onMouseLeave={() => {
+        // Hiding the field unmounts it without a blur
+        saveCommand();
         setVisible(false);
         setShowConfig(false);
       }}
@@ -107,19 +117,18 @@ export function PaneToolbar({
               className="pane-toolbar__config-input"
               type="text"
               placeholder="Startup command..."
-              value={startupCommand ?? ''}
-              onChange={handleCommandChange}
+              value={commandText}
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={saveCommand}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && startupCommand && onRunCommand) {
-                  onRunCommand(startupCommand);
-                }
+                if (e.key === 'Enter') runCommand();
               }}
             />
-            {startupCommand && onRunCommand && (
+            {commandText.trim() && onRunCommand && (
               <button
                 className="pane-toolbar__config-run"
                 title="Run command now"
-                onClick={() => onRunCommand(startupCommand)}
+                onClick={runCommand}
               >
                 Run
               </button>

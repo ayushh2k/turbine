@@ -4,24 +4,30 @@ import { useWorkspaceStore } from '../../state/workspaceStore';
 import { usePtyStatusStore } from '../../hooks/usePtyStatus';
 import { openWorkspaceFolder } from '../../utils/openWorkspaceFolder';
 import { TemplatePicker } from '../overlays/TemplatePicker';
-import { CloseConfirmDialog } from '../overlays/CloseConfirmDialog';
 import type { PaneTemplate } from '../../types';
 import './TabBar.css';
 
 interface TabBarProps {
   onContextMenu?: (e: React.MouseEvent, workspaceId: string) => void;
   onApplyTemplate?: (template: PaneTemplate) => void;
+  onSelectWorkspace: (workspaceId: string) => void;
+  onCloseWorkspace: (workspaceId: string) => void;
   homeActive?: boolean;
   onHomeClick?: () => void;
 }
 
-export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick }: TabBarProps) {
+export function TabBar({
+  onContextMenu,
+  onApplyTemplate,
+  onSelectWorkspace,
+  onCloseWorkspace,
+  homeActive,
+  onHomeClick,
+}: TabBarProps) {
   const {
     workspaces,
     activeWorkspaceId,
     broadcastMode,
-    switchWorkspace,
-    deleteWorkspace,
     reorderWorkspaces,
     renameWorkspace,
   } = useWorkspaceStore();
@@ -34,7 +40,6 @@ export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
-  const [pendingClose, setPendingClose] = useState<{ id: string; name: string } | null>(null);
 
   const sorted = [...workspaces].sort((a, b) => a.tabOrder - b.tabOrder);
 
@@ -81,15 +86,15 @@ export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick
   const handleDrop = useCallback(
     (e: React.DragEvent, toIndex: number) => {
       e.preventDefault();
-      const fromIndex = Number(e.dataTransfer.getData('text/plain'));
-      if (!isNaN(fromIndex) && fromIndex !== toIndex) {
-        reorderWorkspaces(fromIndex, toIndex);
+      // Null when something other than a tab was dropped
+      if (dragIndex !== null && dragIndex !== toIndex) {
+        reorderWorkspaces(dragIndex, toIndex);
       }
       setDragIndex(null);
       setDragOverIndex(null);
       dragCounter.current = 0;
     },
-    [reorderWorkspaces],
+    [dragIndex, reorderWorkspaces],
   );
 
   const handleDragEnd = useCallback(() => {
@@ -142,7 +147,7 @@ export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick
                 .filter(Boolean)
                 .join(' ')}
               draggable
-              onClick={() => switchWorkspace(ws.id)}
+              onClick={() => onSelectWorkspace(ws.id)}
               onContextMenu={(e) => onContextMenu?.(e, ws.id)}
               onDragStart={(e) => handleDragStart(e, index)}
               onDragOver={(e) => handleDragOver(e, index)}
@@ -204,7 +209,7 @@ export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick
                 aria-label={`Close ${ws.name}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setPendingClose({ id: ws.id, name: ws.name });
+                  onCloseWorkspace(ws.id);
                 }}
               >
                 ×
@@ -233,18 +238,6 @@ export function TabBar({ onContextMenu, onApplyTemplate, homeActive, onHomeClick
         )}
         {onApplyTemplate && <TemplatePicker onSelect={onApplyTemplate} />}
       </div>
-
-      {pendingClose && (
-        <CloseConfirmDialog
-          message={`Close workspace "${pendingClose.name}"? All panes in this workspace will be closed.`}
-          confirmLabel="Close workspace"
-          onConfirm={() => {
-            deleteWorkspace(pendingClose.id);
-            setPendingClose(null);
-          }}
-          onCancel={() => setPendingClose(null)}
-        />
-      )}
     </div>
   );
 }

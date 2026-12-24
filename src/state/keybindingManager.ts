@@ -46,6 +46,7 @@ type ActionHandler = () => void;
 class KeybindingManager {
   private handlers = new Map<Action, ActionHandler>();
   private boundListener: ((e: KeyboardEvent) => void) | null = null;
+  private suspended = false;
 
   /** Register a handler for an action. */
   register(action: Action, handler: ActionHandler): void {
@@ -80,13 +81,21 @@ class KeybindingManager {
     });
   }
 
+  /** Let every shortcut through untouched, e.g. while recording a new one. */
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+  }
+
   /** Start listening for global keyboard events. */
   activate(): void {
     if (this.boundListener) return;
 
     this.boundListener = (e: KeyboardEvent) => {
+      if (this.suspended) return;
+
       const pressed = keyEventToCombo(e);
       const bindings = this.getBindings();
+      if (isLineNavigation(e)) return;
 
       for (const [action, combo] of Object.entries(bindings)) {
         if (normalizeCombo(combo) === pressed) {
@@ -111,6 +120,13 @@ class KeybindingManager {
       this.boundListener = null;
     }
   }
+}
+
+/** Cmd+Left/Right in a text field goes to the start or end of the line. xterm also types into a textarea. */
+function isLineNavigation(e: KeyboardEvent): boolean {
+  if (!e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return false;
+  if (!(e.target instanceof Element) || e.target.closest('.xterm')) return false;
+  return e.target.closest('input, textarea, [contenteditable="true"]') !== null;
 }
 
 /** Convert a KeyboardEvent to a normalized combo string. */

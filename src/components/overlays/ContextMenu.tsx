@@ -1,10 +1,12 @@
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback, type RefObject } from 'react';
 import './ContextMenu.css';
 
 export interface ContextMenuItem {
   label: string;
   action: () => void;
   danger?: boolean;
+  /** The action shows something in place of the menu, so it must not close it. */
+  keepOpen?: boolean;
   submenu?: React.ReactNode;
 }
 
@@ -15,12 +17,11 @@ interface ContextMenuProps {
   onClose: () => void;
 }
 
-export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
-
+/** Close a popup on Escape or a click outside it. */
+export function useDismiss(ref: RefObject<HTMLElement | null>, onClose: () => void) {
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (ref.current && e.target instanceof Node && !ref.current.contains(e.target)) {
         onClose();
       }
     };
@@ -33,7 +34,12 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
       document.removeEventListener('mousedown', handleClick);
       document.removeEventListener('keydown', handleEsc);
     };
-  }, [onClose]);
+  }, [ref, onClose]);
+}
+
+export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  useDismiss(menuRef, onClose);
 
   // Adjust position to stay within viewport
   useEffect(() => {
@@ -62,7 +68,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           role="menuitem"
           onClick={() => {
             item.action();
-            onClose();
+            if (!item.keepOpen) onClose();
           }}
         >
           {item.label}

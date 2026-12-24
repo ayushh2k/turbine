@@ -16,7 +16,9 @@ export const useTaskStore = create<TaskState>((set) => ({
   loadTasks: async (projectPath: string) => {
     try {
       const fetchedTasks = await invoke<Task[]>('load_tasks', { projectPath });
-      set({ tasks: fetchedTasks });
+      set((state) => ({
+        tasks: [...state.tasks.filter((t) => t.project_path !== projectPath), ...fetchedTasks],
+      }));
     } catch (e) {
       console.error('Failed to load tasks', e);
     }
