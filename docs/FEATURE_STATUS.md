@@ -25,7 +25,7 @@ Comparison of the 12 original requirements against the current implementation.
 **Status: ✅ Implemented**
 
 - SQLite persistence via `rusqlite` (workspaces, panes, settings, keybindings, themes tables)
-- Auto-save on change (2s debounce) plus periodic 30s safety-net save
+- Auto-save on change (250ms, or 2s while resizing) plus periodic 30s safety-net save
 - Stores workspace name, tab color, pane layout, pane types, working directories, startup commands. Env vars are stored but have no UI yet
 - Pane label, title, and taskId are persisted
 - An unusable database is renamed to `turbine.db.broken-<n>` and replaced. This is logged, not shown in the app
