@@ -370,6 +370,7 @@ function App() {
         pane.type = 'terminal';
         pane.startupCommand = command;
         pane.autoLaunch = true;
+        pane.runOnce = true;
         pane.workingDirectory = workspaceRoot || '.';
         pane.label = `${agentLabel}: ${task.title}`;
         pane.taskId = task.id;
@@ -431,6 +432,7 @@ function App() {
       pane.workingDirectory = item.projectPath;
       pane.startupCommand = item.agent.command;
       pane.autoLaunch = true;
+      pane.runOnce = true;
       pane.label = item.agent.role;
 
       useWorkspaceStore.setState((current) => ({

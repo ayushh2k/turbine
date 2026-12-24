@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useWorkspaceStore } from '../state/workspaceStore';
 import { useSettingsStore } from '../state/settingsStore';
-import { launchAgents } from '../state/agentLauncher';
 import { applyTheme, loadPersistedThemes } from '../themes/themeEngine';
 
 export function useAppStartup(createWorkspace: (name?: string) => unknown) {
@@ -49,18 +48,6 @@ export function useAppStartup(createWorkspace: (name?: string) => unknown) {
       }
 
       applyTheme(useSettingsStore.getState().settings.theme);
-
-      const refreshedState = useWorkspaceStore.getState();
-      const activeWorkspace =
-        refreshedState.workspaces.find((workspace) => workspace.id === refreshedState.activeWorkspaceId) ??
-        refreshedState.workspaces[0];
-
-      if (activeWorkspace) {
-        const errors = await launchAgents(activeWorkspace.panes);
-        if (errors.size > 0) {
-          console.warn('Agent launch errors:', Object.fromEntries(errors));
-        }
-      }
 
       if (!cancelled) {
         setLoading(false);
