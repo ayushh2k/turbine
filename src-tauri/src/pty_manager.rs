@@ -827,6 +827,25 @@ mod tests {
         );
     }
 
+    /// macOS closes the terminal along with the shell, so the test above can only
+    /// catch a wait for its end on Linux.
+    #[test]
+    fn exit_does_not_wait_for_the_terminal_to_close() {
+        let process = std::process::Command::new("false").spawn().unwrap();
+        let child: SharedChild = Arc::new(Mutex::new(Box::new(process)));
+        let (_still_open, reader_done) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            report_exit(&child, &PaneOutput::new(false), &reader_done, |event| {
+                let _ = tx.send(event);
+            })
+        });
+        assert_eq!(
+            wait_for_exit(&events),
+            Some(PtyEvent::Exit { exit_code: Some(1) })
+        );
+    }
+
     #[test]
     fn search_path_keeps_inherited_folders_once() {
         let path = search_path("/bin:/opt/mine:/usr/bin");
@@ -866,7 +885,8 @@ mod tests {
     fn closing_a_flooding_pane_with_unread_input_leaves_no_process_behind() {
         let manager = PtyManager::new();
         let _events = run(&manager, "p", "yes");
-        manager.write("p", vec![b'x'; 5600]).unwrap();
+        // Whole lines, because macOS drops the excess of an unfinished one.
+        manager.write("p", b"unread\n".repeat(800)).unwrap();
         let (output, child) = {
             let entries = manager.entries.lock().unwrap();
             (
