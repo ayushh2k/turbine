@@ -6,6 +6,7 @@ import { HomeScreen } from '../viewers/HomeScreen';
 import { TerminalPane } from '../terminal/TerminalPane';
 import { CodeViewer } from '../viewers/CodeViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
+import { EmptyViewer } from '../viewers/EmptyViewer';
 import { TaskBoard } from '../viewers/TaskBoard';
 import { DiffViewer } from '../viewers/DiffViewer';
 import { SwarmPanel } from '../swarm/SwarmPanel';
@@ -15,6 +16,7 @@ import { CloseConfirmDialog } from '../overlays/CloseConfirmDialog';
 import { usePaneStatus } from '../../hooks/usePtyStatus';
 import { usePtyStatusStore } from '../../hooks/usePtyStatus';
 import { useWorkspaceStore } from '../../state/workspaceStore';
+import { isMediaFilePath } from '../../utils/mediaFiles';
 import './PaneContainer.css';
 
 function getPaneTypeLabel(pane: PaneConfig): string {
@@ -544,7 +546,10 @@ function LeafPane({
           onRunTask={onRunTask}
         />
       )}
-      {pane?.type === 'media_viewer' && pane.workingDirectory && (
+      {pane?.type === 'media_viewer' && !isMediaFilePath(pane.workingDirectory) && (
+        <EmptyViewer onFocus={handleFocusPane} />
+      )}
+      {pane?.type === 'media_viewer' && isMediaFilePath(pane.workingDirectory) && (
         <MediaViewer
           filePath={pane.workingDirectory}
           onFocus={() => onFocusPane(paneId)}

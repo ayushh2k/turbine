@@ -16,19 +16,6 @@ export function UpdateNotification() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const autoUpdateEnabled = useSettingsStore((s) => s.settings.autoUpdateEnabled);
 
-  const checkForUpdates = useCallback(async () => {
-    if (!UPDATER_CONFIGURED) return;
-    try {
-      const result = await invoke<UpdateInfo | null>('check_for_updates');
-      if (result) {
-        setInfo(result);
-        setState('available');
-      }
-    } catch {
-      // Silently ignore update check failures (offline, no server, etc.)
-    }
-  }, []);
-
   useEffect(() => {
     if (!autoUpdateEnabled || !UPDATER_CONFIGURED) return;
 
@@ -56,6 +43,11 @@ export function UpdateNotification() {
     invoke('install_update')
       .then(() => setState('ready'))
       .catch((err) => {
+        // install_update looks for the update again, and it may be gone by now.
+        if (String(err) === 'No update available') {
+          setState('idle');
+          return;
+        }
         setErrorMsg(String(err));
         setState('error');
       });
@@ -64,11 +56,6 @@ export function UpdateNotification() {
   const handleDismiss = useCallback(() => {
     setState('idle');
   }, []);
-
-  const handleRetry = useCallback(() => {
-    setErrorMsg(null);
-    checkForUpdates();
-  }, [checkForUpdates]);
 
   if (state === 'idle') return null;
 
@@ -113,7 +100,7 @@ export function UpdateNotification() {
           <span className="update-notification__text update-notification__text--error">
             Update failed: {errorMsg}
           </span>
-          <button className="update-notification__btn" onClick={handleRetry}>
+          <button className="update-notification__btn" onClick={handleUpdate}>
             Retry
           </button>
           <button className="update-notification__btn" onClick={handleDismiss}>

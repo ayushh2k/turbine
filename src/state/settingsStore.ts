@@ -18,6 +18,25 @@ interface SettingsState {
   resetSettings: () => void;
 }
 
+function isSettingKey(key: string): key is keyof AppSettings {
+  return key in DEFAULT_SETTINGS;
+}
+
+/** Undo a failed change, but keep any setting that was changed again since. */
+function revertSettings(
+  latest: AppSettings,
+  attempted: AppSettings,
+  previous: AppSettings,
+  keys: (keyof AppSettings)[],
+): AppSettings {
+  const reverted = { ...latest };
+  const revert = <K extends keyof AppSettings>(key: K) => {
+    if (reverted[key] === attempted[key]) reverted[key] = previous[key];
+  };
+  keys.forEach(revert);
+  return reverted;
+}
+
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: { ...DEFAULT_SETTINGS },
 
@@ -54,16 +73,22 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
     set({ settings: merged });
 
-    await invoke('save_settings', {
-      settings: {
-        theme: merged.theme,
-        default_shell: merged.defaultShell,
-        agent_launch_delay: merged.agentLaunchDelay,
-        terminal_scrollback_lines: merged.terminalScrollbackLines,
-        custom_keybindings: merged.customKeybindings,
-        auto_update_enabled: merged.autoUpdateEnabled,
-      },
-    });
+    try {
+      await invoke('save_settings', {
+        settings: {
+          theme: merged.theme,
+          default_shell: merged.defaultShell,
+          agent_launch_delay: merged.agentLaunchDelay,
+          terminal_scrollback_lines: merged.terminalScrollbackLines,
+          custom_keybindings: merged.customKeybindings,
+          auto_update_enabled: merged.autoUpdateEnabled,
+        },
+      });
+    } catch (err) {
+      const keys = Object.keys(partial).filter(isSettingKey);
+      set((state) => ({ settings: revertSettings(state.settings, merged, current, keys) }));
+      throw err;
+    }
   },
 
   resetSettings: () => {

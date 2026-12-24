@@ -49,8 +49,15 @@ pub struct CustomThemeRecord {
 pub struct FileContent {
     pub content: String,
     pub total_size: u64,
-    pub offset: u64,
+    pub next_offset: u64, // in raw bytes, not characters
     pub is_complete: bool,
+    pub is_text: bool, // false: `content` is a lossy copy for display only
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct GitDiff {
+    pub diff: String,
+    pub truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

@@ -1,6 +1,6 @@
 import { useMemo, useState, useCallback, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import type { FileTreeEntry } from '../../types';
+import { loadGitStatuses, type GitStatus } from '../../utils/gitStatus';
 import './FileBrowser.css';
 
 /** File icon color + letter, mimicking VS Code's Seti icon theme. */
@@ -74,7 +74,11 @@ function getFileIconDef(name: string): FileIconDef {
   return map[ext] ?? { letter: 'F', color: '#6d8086' };
 }
 
-type GitStatus = 'new' | 'modified' | 'deleted' | 'renamed' | 'clean';
+/** Most entries `list_workspace_files` returns (`MAX_LISTED_ENTRIES` in file_ops.rs). */
+const MAX_LISTED_ENTRIES = 20_000;
+
+// localeCompare with options builds a collator per call, which takes seconds for a large folder.
+const nameOrder = new Intl.Collator(undefined, { sensitivity: 'base' });
 
 type DirGitStatus = 'new' | 'modified';
 
@@ -82,7 +86,6 @@ type DirGitStatus = 'new' | 'modified';
  * Rolls up file-level git statuses to directory level (VS Code style).
  * - "new" wins if any descendant is new (untracked).
  * - Otherwise "modified" if any descendant is modified/deleted/renamed.
- * Clean dirs are omitted from the map.
  */
 function rollupDirStatuses(
   fileStatuses: Map<string, GitStatus>,
@@ -90,8 +93,6 @@ function rollupDirStatuses(
   const dirStatuses = new Map<string, DirGitStatus>();
 
   for (const [filePath, status] of fileStatuses) {
-    if (status === 'clean') continue;
-
     const segments = filePath.split('/').filter(Boolean);
     // Walk every ancestor directory
     for (let i = 1; i < segments.length; i++) {
@@ -171,7 +172,7 @@ function createTree(entries: FileTreeEntry[]): FileTreeNode[] {
   };
 
   const sortedEntries = [...normalizedEntries].sort((a, b) =>
-    a.relativePath.localeCompare(b.relativePath, undefined, { sensitivity: 'base' }),
+    nameOrder.compare(a.relativePath, b.relativePath),
   );
 
   for (const entry of sortedEntries) {
@@ -214,7 +215,7 @@ function createTree(entries: FileTreeEntry[]): FileTreeNode[] {
         return a.isDir ? -1 : 1;
       }
 
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      return nameOrder.compare(a.name, b.name);
     });
 
     for (const node of nodes) {
@@ -252,20 +253,19 @@ export function FileBrowser({
   const tree = useMemo(() => createTree(entries), [entries]);
   const gitDirStatuses = useMemo(() => rollupDirStatuses(gitStatuses), [gitStatuses]);
 
+  // Badges are keyed by relative path, so those of another folder would match here.
+  useEffect(() => setGitStatuses(new Map()), [rootPath]);
+
   // Fetch git status for the project
   useEffect(() => {
     if (!rootPath) return;
-    invoke<Record<string, string>>('git_status', { path: rootPath })
-      .then((result) => {
-        const map = new Map<string, GitStatus>();
-        for (const [file, status] of Object.entries(result)) {
-          map.set(file, status as GitStatus);
-        }
-        setGitStatuses(map);
-      })
-      .catch(() => {
-        // git not available or not a git repo — ignore
-      });
+    let cancelled = false;
+    void loadGitStatuses(rootPath).then((statuses) => {
+      if (!cancelled) setGitStatuses(statuses);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [rootPath, entries]);
 
   const fileMatches = useMemo(() => {
@@ -324,6 +324,12 @@ export function FileBrowser({
         {!rootPath && (
           <div className="file-browser__empty">
             Open a folder to browse files
+          </div>
+        )}
+
+        {rootPath && entries.length >= MAX_LISTED_ENTRIES && (
+          <div className="file-browser__empty">
+            Large folder: some files are not listed. Open a smaller folder to see them.
           </div>
         )}
 
@@ -391,7 +397,7 @@ interface TreeNodeProps {
 }
 
 function gitStatusClass(status: GitStatus | undefined): string {
-  if (!status || status === 'clean') return '';
+  if (!status) return '';
   return `file-browser__row--git-${status}`;
 }
 

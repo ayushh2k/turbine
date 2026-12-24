@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { applyTheme } from '../../themes/themeEngine';
+import { useSettingsStore } from '../../state/settingsStore';
 import './CommandPalette.css';
 
 export interface PaletteAction {
@@ -12,8 +14,6 @@ export interface PaletteAction {
   handler: () => void;
   /** Called when this item is highlighted via arrow keys (live preview). */
   preview?: () => void;
-  /** Called when the palette closes without executing this item (revert preview). */
-  revertPreview?: () => void;
 }
 
 interface CommandPaletteProps {
@@ -66,6 +66,7 @@ export function CommandPalette({ actions, onClose }: CommandPaletteProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const isPreviewingRef = useRef(false);
 
   const isCommandMode = query.startsWith('>');
   const searchQuery = isCommandMode ? query.slice(1).trimStart() : query;
@@ -111,24 +112,33 @@ export function CommandPalette({ actions, onClose }: CommandPaletteProps) {
     inputRef.current?.focus();
   }, []);
 
+  const endPreview = useCallback(() => {
+    if (!isPreviewingRef.current) return;
+    isPreviewingRef.current = false;
+    applyTheme(useSettingsStore.getState().settings.theme);
+  }, []);
+
+  // Runs after a picked theme is in the settings, so it never undoes the choice.
+  useEffect(() => endPreview, [endPreview]);
+
   // Scroll selected item into view and trigger live preview
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
     const item = list.children[selectedIndex] as HTMLElement | undefined;
     item?.scrollIntoView({ block: 'nearest' });
-    filtered[selectedIndex]?.preview?.();
-  }, [selectedIndex, filtered]);
-
-  const revertAndClose = useCallback(() => {
-    // Revert any live preview before closing
-    filtered[selectedIndex]?.revertPreview?.();
-    onClose();
-  }, [onClose, filtered, selectedIndex]);
+    const preview = filtered[selectedIndex]?.preview;
+    if (preview) {
+      isPreviewingRef.current = true;
+      preview();
+    } else {
+      endPreview();
+    }
+  }, [selectedIndex, filtered, endPreview]);
 
   const execute = useCallback(
     (action: PaletteAction) => {
-      onClose(); // no revert — user confirmed the selection
+      onClose();
       action.handler();
     },
     [onClose],
@@ -153,15 +163,15 @@ export function CommandPalette({ actions, onClose }: CommandPaletteProps) {
           break;
         case 'Escape':
           e.preventDefault();
-          revertAndClose();
+          onClose();
           break;
       }
     },
-    [filtered, selectedIndex, execute, revertAndClose],
+    [filtered, selectedIndex, execute, onClose],
   );
 
   return (
-    <div className="command-palette__backdrop" onClick={revertAndClose}>
+    <div className="command-palette__backdrop" onClick={onClose}>
       <div
         className="command-palette"
         role="dialog"

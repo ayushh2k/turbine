@@ -46,6 +46,7 @@ type ActionHandler = () => void;
 class KeybindingManager {
   private handlers = new Map<Action, ActionHandler>();
   private boundListener: ((e: KeyboardEvent) => void) | null = null;
+  private suspended = false;
 
   /** Register a handler for an action. */
   register(action: Action, handler: ActionHandler): void {
@@ -80,11 +81,18 @@ class KeybindingManager {
     });
   }
 
+  /** Let every shortcut through untouched, e.g. while recording a new one. */
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+  }
+
   /** Start listening for global keyboard events. */
   activate(): void {
     if (this.boundListener) return;
 
     this.boundListener = (e: KeyboardEvent) => {
+      if (this.suspended) return;
+
       const pressed = keyEventToCombo(e);
       const bindings = this.getBindings();
 

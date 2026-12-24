@@ -1,6 +1,16 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import type { GitDiff } from '../../types';
+import { parseDiff, type DiffLineKind } from '../../utils/diffLines';
 import './DiffViewer.css';
+
+const LINE_CLASS: Record<DiffLineKind, string> = {
+  add: 'diff-line diff-line--add',
+  remove: 'diff-line diff-line--remove',
+  hunk: 'diff-line diff-line--hunk',
+  meta: 'diff-line diff-line--meta',
+  context: 'diff-line',
+};
 
 interface DiffViewerProps {
   projectPath: string;
@@ -8,20 +18,22 @@ interface DiffViewerProps {
 }
 
 export function DiffViewer({ projectPath, onFocus }: DiffViewerProps) {
-  const [diffText, setDiffText] = useState<string | null>(null);
+  const [gitDiff, setGitDiff] = useState<GitDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const latestRequest = useRef(0);
 
   const loadDiff = useCallback(async () => {
+    const request = ++latestRequest.current;
     setLoading(true);
     setError(null);
     try {
-      const result = await invoke<string>('get_git_diff', { path: projectPath });
-      setDiffText(result);
-    } catch (e: any) {
-      setError(e.toString());
+      const result = await invoke<GitDiff>('get_git_diff', { path: projectPath });
+      if (request === latestRequest.current) setGitDiff(result);
+    } catch (e) {
+      if (request === latestRequest.current) setError(String(e));
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, [projectPath]);
 
@@ -29,24 +41,8 @@ export function DiffViewer({ projectPath, onFocus }: DiffViewerProps) {
     void loadDiff();
   }, [loadDiff]);
 
-  const renderLine = (line: string, index: number) => {
-    let className = 'diff-line';
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      className += ' diff-line--add';
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      className += ' diff-line--remove';
-    } else if (line.startsWith('@@')) {
-      className += ' diff-line--hunk';
-    } else if (line.startsWith('diff') || line.startsWith('index')) {
-      className += ' diff-line--meta';
-    }
-
-    return (
-      <div key={index} className={className}>
-        <span className="diff-line-content">{line}</span>
-      </div>
-    );
-  };
+  const { lines, hiddenLines } = useMemo(() => parseDiff(gitDiff?.diff ?? ''), [gitDiff]);
+  const truncated = gitDiff?.truncated ?? false;
 
   return (
     <div className="diff-viewer" onClick={onFocus}>
@@ -60,13 +56,25 @@ export function DiffViewer({ projectPath, onFocus }: DiffViewerProps) {
       <div className="diff-viewer__content">
         {error && <div className="diff-viewer__error">{error}</div>}
         
-        {!error && !loading && diffText === '' && (
+        {!error && !loading && gitDiff?.diff === '' && (
           <div className="diff-viewer__empty">No active changes found in workspace.</div>
         )}
 
-        {!error && diffText && (
+        {!error && lines.length > 0 && (
           <div className="diff-viewer__code">
-            {diffText.split('\n').map(renderLine)}
+            {lines.map((line, index) => (
+              <div key={index} className={LINE_CLASS[line.kind]}>
+                <span className="diff-line-content">{line.text}</span>
+              </div>
+            ))}
+            {(hiddenLines > 0 || truncated) && (
+              <div className="diff-line--meta">
+                {hiddenLines > 0
+                  ? `${hiddenLines.toLocaleString('en-US')}${truncated ? '+' : ''} more lines`
+                  : 'More changes'}{' '}
+                not shown. Run git diff in a terminal to see them.
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -3,6 +3,7 @@ import type { ThemeDef } from '../types';
 import { builtinThemes } from './builtinThemes';
 
 const themeRegistry = new Map<string, ThemeDef>();
+const defaultTheme = builtinThemes[0];
 
 // Register all built-in themes
 for (const theme of builtinThemes) {
@@ -30,14 +31,70 @@ export function registerCustomTheme(theme: ThemeDef): void {
   themeRegistry.set(theme.id, theme);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
+
+/** Take the known colours from `source`, and the default for any that is missing. */
+function fillColors(
+  source: Record<string, unknown>,
+  defaults: Record<string, string>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(defaults).map(([key, fallback]) => {
+      const color = source[key];
+      return [key, isNonEmptyString(color) ? color : fallback];
+    }),
+  );
+}
+
+function parseTheme(value: unknown): ThemeDef {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.name) ||
+    !isRecord(value.colors)
+  ) {
+    throw new Error('Invalid theme JSON: missing required fields (id, name, colors)');
+  }
+
+  const { terminal, codeViewer, ...colors } = value.colors;
+  if (!isRecord(terminal)) {
+    throw new Error('Invalid theme JSON: missing the colors.terminal group');
+  }
+  if (!isRecord(codeViewer)) {
+    throw new Error('Invalid theme JSON: missing the colors.codeViewer group');
+  }
+
+  const defaults = defaultTheme.colors;
+  const color = (key: 'background' | 'foreground' | 'accent' | 'tabBar' | 'paneBorder') => {
+    const own = colors[key];
+    return isNonEmptyString(own) ? own : defaults[key];
+  };
+  return {
+    id: value.id,
+    name: value.name,
+    colors: {
+      background: color('background'),
+      foreground: color('foreground'),
+      accent: color('accent'),
+      tabBar: color('tabBar'),
+      paneBorder: color('paneBorder'),
+      terminal: fillColors(terminal, defaults.terminal),
+      codeViewer: fillColors(codeViewer, defaults.codeViewer),
+    },
+  };
+}
+
 /**
  * Load a custom theme from a JSON string.
  */
 export function loadCustomThemeJson(json: string): ThemeDef {
-  const theme = JSON.parse(json) as ThemeDef;
-  if (!theme.id || !theme.name || !theme.colors) {
-    throw new Error('Invalid theme JSON: missing required fields (id, name, colors)');
-  }
+  const theme = parseTheme(JSON.parse(json));
   registerCustomTheme(theme);
   return theme;
 }
@@ -65,13 +122,13 @@ export async function persistCustomTheme(theme: ThemeDef, themeJson?: string): P
 
 /**
  * Apply a theme by setting CSS custom properties on the document root.
+ * Applies the default theme and returns false when the theme does not exist.
  */
 export function applyTheme(themeId: string): boolean {
   const theme = themeRegistry.get(themeId);
-  if (!theme) return false;
 
   const root = document.documentElement;
-  const { colors } = theme;
+  const { colors } = theme ?? defaultTheme;
 
   // Core UI colors
   root.style.setProperty('--color-bg', colors.background);
@@ -115,7 +172,7 @@ export function applyTheme(themeId: string): boolean {
   root.style.setProperty('--cv-fg', cvColors.foreground);
   root.style.setProperty('--cv-line-number', cvColors.lineNumber);
 
-  return true;
+  return theme !== undefined;
 }
 
 /**
