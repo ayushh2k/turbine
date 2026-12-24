@@ -1,11 +1,31 @@
 use rusqlite::{Connection, ErrorCode, Result as SqliteResult};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 /// Result of database initialization.
 pub struct DbInitResult {
     pub connection: Connection,
     /// True if an unusable database was set aside and replaced with an empty one.
     pub was_recreated: bool,
+    /// Keep this for as long as the app runs.
+    pub instance_lock: InstanceLock,
+}
+
+/// Shows other Turbine processes with the same data that this one is running. The system
+/// releases it when the process ends, however it ends.
+pub struct InstanceLock(#[allow(dead_code)] Option<Mutex<Connection>>);
+
+/// Returns None when another process holds the lock. SQLite does the locking on an empty
+/// file next to the database, because that works the same on every platform.
+fn take_instance_lock(db_path: &Path) -> Option<Connection> {
+    if db_path == Path::new(":memory:") {
+        return None;
+    }
+    let lock = Connection::open(db_path.with_extension("lock")).ok()?;
+    lock.busy_timeout(Duration::ZERO).ok()?;
+    lock.execute_batch("BEGIN EXCLUSIVE").ok()?;
+    Some(lock)
 }
 
 /// Creates all required tables in the database.
@@ -410,7 +430,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
 }
 
 /// Creates missing tables and applies migrations, all or nothing.
-fn prepare(conn: &mut Connection) -> SqliteResult<()> {
+fn prepare(conn: &mut Connection, only_instance: bool) -> SqliteResult<()> {
     // Migrations rebuild tables. With foreign keys on, dropping the old copy would
     // delete or unlink every row in other tables that refers to it. The pragma has
     // no effect inside a transaction, so it brackets this one.
@@ -419,28 +439,35 @@ fn prepare(conn: &mut Connection) -> SqliteResult<()> {
     create_tables(&tx)?;
     create_log_dashboard_tables(&tx)?;
     run_migrations(&tx)?;
-    fail_interrupted_runs(&tx)?;
+    if only_instance {
+        fail_interrupted_runs(&tx)?;
+    }
     tx.commit()?;
     conn.pragma_update(None, "foreign_keys", true)
 }
 
-/// Agents end with the app, so a run still marked active at startup was cut off.
+/// Agents end with the app, so a run still marked active at startup was cut off. A paused
+/// run that waited between two steps lost nothing and can still be resumed.
 fn fail_interrupted_runs(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(
         "
+        CREATE TEMP TABLE cut_runs AS SELECT id FROM swarm_runs
+            WHERE status NOT IN ('Completed', 'Failed', 'Paused')
+               OR id IN (SELECT swarm_run_id FROM swarm_agents WHERE status IN ('pending', 'running'));
         UPDATE swarm_agents SET status = 'cancelled', completed_at = datetime('now')
             WHERE status IN ('pending', 'running');
         UPDATE workflow_steps SET status = CASE status WHEN 'running' THEN 'failed' ELSE 'skipped' END
-            WHERE status IN ('pending', 'running');
+            WHERE status IN ('pending', 'running') AND swarm_run_id IN (SELECT id FROM cut_runs);
         UPDATE swarm_runs SET status = 'Failed', current_role = NULL, updated_at = datetime('now')
-            WHERE status NOT IN ('Completed', 'Failed');
+            WHERE id IN (SELECT id FROM cut_runs);
+        DROP TABLE cut_runs;
         ",
     )
 }
 
-fn open(db_path: &Path) -> SqliteResult<Connection> {
+fn open(db_path: &Path, only_instance: bool) -> SqliteResult<Connection> {
     let mut conn = Connection::open(db_path)?;
-    prepare(&mut conn)?;
+    prepare(&mut conn, only_instance)?;
     Ok(conn)
 }
 
@@ -468,21 +495,27 @@ fn is_environment_problem(error: &rusqlite::Error) -> bool {
 /// an empty one, so the app starts and the old data can still be recovered. Problems
 /// with the environment are returned as errors and leave the file alone.
 pub fn init_db(db_path: &Path) -> Result<DbInitResult, String> {
-    match open(db_path) {
+    let lock = take_instance_lock(db_path);
+    let only_instance = lock.is_some();
+    let instance_lock = InstanceLock(lock.map(Mutex::new));
+
+    match open(db_path, only_instance) {
         Ok(connection) => Ok(DbInitResult {
             connection,
             was_recreated: false,
+            instance_lock,
         }),
         Err(e) if is_environment_problem(&e) => Err(format!("Failed to open database: {e}")),
         Err(e) => {
             let backup = set_aside(db_path)
                 .map_err(|io| format!("Database is unusable ({e}) and cannot be moved: {io}"))?;
             eprintln!("Database is unusable ({e}), moved to {}", backup.display());
-            let connection =
-                open(db_path).map_err(|e| format!("Failed to create fresh database: {e}"))?;
+            let connection = open(db_path, only_instance)
+                .map_err(|e| format!("Failed to create fresh database: {e}"))?;
             Ok(DbInitResult {
                 connection,
                 was_recreated: true,
+                instance_lock,
             })
         }
     }
@@ -812,7 +845,8 @@ mod tests {
             INSERT INTO workflow_steps (id, swarm_run_id, step_order, preset_id, status) VALUES
                 ('s1', 'cut', 0, 'default_claude', 'completed'),
                 ('s2', 'cut', 1, 'default_claude', 'running'),
-                ('s3', 'cut', 2, 'default_claude', 'pending');
+                ('s3', 'cut', 2, 'default_claude', 'pending'),
+                ('s4', 'paused', 0, 'default_claude', 'pending');
             ",
         )
         .unwrap();
@@ -827,12 +861,35 @@ mod tests {
                 .collect::<SqliteResult<_>>()
                 .unwrap()
         };
-        assert_eq!(statuses("swarm_runs"), ["Failed", "Completed", "Failed"]);
+        assert_eq!(statuses("swarm_runs"), ["Failed", "Completed", "Paused"]);
         assert_eq!(statuses("swarm_agents"), ["completed", "cancelled"]);
         assert_eq!(
             statuses("workflow_steps"),
-            ["completed", "failed", "skipped"]
+            ["completed", "failed", "skipped", "pending"]
         );
+    }
+
+    #[test]
+    fn a_second_instance_leaves_the_runs_of_the_first_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let first = init_db(&db_path).unwrap();
+        first
+            .connection
+            .execute_batch(
+                "INSERT INTO swarm_runs (id, project_path, status) VALUES ('r', '/r', 'Running')",
+            )
+            .unwrap();
+        let status = |conn: &Connection| -> String {
+            conn.query_row("SELECT status FROM swarm_runs", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let second = init_db(&db_path).unwrap();
+        assert_eq!(status(&second.connection), "Running");
+
+        drop((first, second));
+        assert_eq!(status(&init_db(&db_path).unwrap().connection), "Failed");
     }
 
     #[test]
