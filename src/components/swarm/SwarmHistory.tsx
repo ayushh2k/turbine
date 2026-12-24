@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { SwarmRun, SwarmAgent, MailboxMessage } from '../../types';
+import { parseDbTime } from '../../utils/dbTime';
 import './SwarmHistory.css';
 
 interface SwarmHistoryProps {
@@ -9,7 +10,7 @@ interface SwarmHistoryProps {
 
 function formatDate(iso: string | null): string {
   if (!iso) return '--';
-  const d = new Date(iso);
+  const d = parseDbTime(iso);
   if (isNaN(d.getTime())) return iso;
   return d.toLocaleDateString(undefined, {
     month: 'short',
@@ -21,8 +22,8 @@ function formatDate(iso: string | null): string {
 
 function durationMs(start: string | null, end: string | null): number | null {
   if (!start) return null;
-  const s = new Date(start).getTime();
-  const e = end ? new Date(end).getTime() : Date.now();
+  const s = parseDbTime(start).getTime();
+  const e = end ? parseDbTime(end).getTime() : Date.now();
   if (isNaN(s) || isNaN(e)) return null;
   return e - s;
 }
@@ -107,12 +108,12 @@ export function SwarmHistory({ projectPath }: SwarmHistoryProps) {
     const starts = agents
       .map((a) => a.started_at)
       .filter(Boolean)
-      .map((t) => new Date(t!).getTime())
+      .map((t) => parseDbTime(t!).getTime())
       .filter((t) => !isNaN(t));
     const ends = agents
       .map((a) => a.completed_at ?? a.started_at)
       .filter(Boolean)
-      .map((t) => new Date(t!).getTime())
+      .map((t) => parseDbTime(t!).getTime())
       .filter((t) => !isNaN(t));
     if (starts.length === 0) return null;
     const min = Math.min(...starts);
@@ -275,8 +276,8 @@ export function SwarmHistory({ projectPath }: SwarmHistoryProps) {
                       {agents.length > 0 && timelineBounds && (
                         <div className="swarm-history__timeline-chart">
                           {agents.map((agent) => {
-                            const start = agent.started_at ? new Date(agent.started_at).getTime() : timelineBounds.min;
-                            const end = agent.completed_at ? new Date(agent.completed_at).getTime() : (agent.status === 'running' ? Date.now() : start);
+                            const start = agent.started_at ? parseDbTime(agent.started_at).getTime() : timelineBounds.min;
+                            const end = agent.completed_at ? parseDbTime(agent.completed_at).getTime() : (agent.status === 'running' ? Date.now() : start);
                             const leftPct = ((start - timelineBounds.min) / timelineBounds.span) * 100;
                             const widthPct = Math.max(((end - start) / timelineBounds.span) * 100, 1);
                             return (

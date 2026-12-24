@@ -900,7 +900,8 @@
   background: rgba(255, 255, 255, 0.02);
 }
 
-.wf-step--pending { opacity: 0.35; }
+.wf-step--pending,
+.wf-step--skipped { opacity: 0.35; }
 .wf-step--running {
   border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
   background: color-mix(in srgb, var(--color-accent) 6%, transparent);
