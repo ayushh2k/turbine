@@ -292,6 +292,11 @@ fn replace_file(target: &Path, content: &[u8]) -> io::Result<()> {
         Ok(current) if current.is_file() => {
             // A rename would get past a read-only file.
             fs::OpenOptions::new().write(true).open(target)?;
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&current) > 1 {
+                // A rename would split the file from its other names.
+                return fs::write(target, content);
+            }
             Some(current)
         }
         Ok(_) => return fs::write(target, content),
@@ -979,17 +984,30 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("a.txt");
         fs::write(&path, "old").unwrap();
-        // The second name still shows the old file if it was never truncated.
-        fs::hard_link(&path, dir.path().join("old.txt")).unwrap();
+        let mut old = fs::File::open(&path).unwrap();
 
         write_file(text(&path), "new".into()).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("old.txt")).unwrap(),
-            "old"
-        );
-        assert_eq!(names_in(&dir), ["a.txt", "old.txt"]);
+        // A file that is open keeps its content only if it was never truncated.
+        let mut content = String::new();
+        old.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "old");
+        assert_eq!(names_in(&dir), ["a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_other_names_of_a_file_in_step() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let linked = dir.path().join("linked.txt");
+        fs::write(&path, "old").unwrap();
+        fs::hard_link(&path, &linked).unwrap();
+
+        write_file(text(&path), "new".into()).unwrap();
+
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "new");
     }
 
     #[test]
