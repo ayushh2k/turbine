@@ -7,6 +7,7 @@ import type {
   DashboardPaneState,
   LogLevel,
 } from '../types';
+import { buildFilterPredicate } from '../utils/filterEngine';
 import { RingBuffer } from '../utils/ringBuffer';
 
 /** Default buffer capacity: 100,000 log entries per pane */
@@ -15,12 +16,34 @@ const BUFFER_CAPACITY = 100_000;
 /** Maximum number of concurrent log sources per pane */
 const MAX_SOURCES = 20;
 
+// Rows handed to the virtual list. The full ring buffer stays available for
+// filtering, but rendering 100k rows means a ~3M-px scroll spacer whose
+// forced layouts (auto-scroll writes scrollTop every flush) hammer WebKit.
+const MAX_DISPLAYED_ENTRIES = 5_000;
+
 /**
  * Internal pane state that extends the public DashboardPaneState type
  * with the ring buffer (not serializable, so kept out of the shared type).
  */
 export interface InternalDashboardPaneState extends DashboardPaneState {
   buffer: RingBuffer<LogEntry>;
+  /** What the buffer held when the stream was paused, or null while it is live. */
+  pausedEntries: LogEntry[] | null;
+  sourceStatuses: Map<string, SourceStatus>;
+}
+
+/** The newest entries that pass the pane's filter, frozen while it is paused. */
+export function displayedEntries({
+  buffer,
+  pausedEntries,
+  filter,
+}: InternalDashboardPaneState): LogEntry[] {
+  const entries = pausedEntries ?? buffer.getAll();
+  const matched =
+    !filter.regex && filter.levels.size === 0 && filter.sources.size === 0
+      ? entries
+      : entries.filter(buildFilterPredicate(filter));
+  return matched.length > MAX_DISPLAYED_ENTRIES ? matched.slice(-MAX_DISPLAYED_ENTRIES) : matched;
 }
 
 interface LogDashboardStoreState {
@@ -43,6 +66,8 @@ function createDefaultPaneState(): InternalDashboardPaneState {
   return {
     sources: [],
     buffer: new RingBuffer<LogEntry>(BUFFER_CAPACITY),
+    pausedEntries: null,
+    sourceStatuses: new Map<string, SourceStatus>(),
     filter: {
       regex: null,
       levels: new Set<LogLevel>(),
@@ -128,6 +153,7 @@ export const useLogDashboardStore = create<LogDashboardStoreState>((set, get) =>
       dashboards.set(paneId, {
         ...pane,
         isPaused: paused,
+        pausedEntries: paused ? (pane.pausedEntries ?? pane.buffer.getAll()) : null,
         // Reset pausedEntryCount when resuming
         pausedEntryCount: paused ? pane.pausedEntryCount : 0,
       });
@@ -173,26 +199,29 @@ export const useLogDashboardStore = create<LogDashboardStoreState>((set, get) =>
       const pane = dashboards.get(paneId);
       if (!pane) return state;
 
+      const sourceStatuses = new Map(pane.sourceStatuses);
+      sourceStatuses.delete(sourceId);
+
       dashboards.set(paneId, {
         ...pane,
         sources: pane.sources.filter((s) => s.id !== sourceId),
+        sourceStatuses,
       });
 
       return { dashboards };
     });
   },
 
-  updateSourceStatus: (paneId: string, _sourceId: string, _status: SourceStatus) => {
-    // Source status is tracked externally (LogStreamManager handles SourceStatusEntry).
-    // This action is a hook for the store to react to status changes if needed.
-    // For now, we trigger a re-render by touching the dashboards map.
+  updateSourceStatus: (paneId: string, sourceId: string, status: SourceStatus) => {
     set((state) => {
       const dashboards = new Map(state.dashboards);
       const pane = dashboards.get(paneId);
-      if (!pane) return state;
+      if (!pane?.sources.some((s) => s.id === sourceId)) return state;
 
-      // Clone to trigger re-render for consumers watching this pane
-      dashboards.set(paneId, { ...pane });
+      dashboards.set(paneId, {
+        ...pane,
+        sourceStatuses: new Map(pane.sourceStatuses).set(sourceId, status),
+      });
       return { dashboards };
     });
   },

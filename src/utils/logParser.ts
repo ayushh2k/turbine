@@ -1,4 +1,5 @@
 import type { LogEntry, LogLevel, TimestampFormat } from '../types';
+import { stripAnsi } from './ansi';
 
 /**
  * Detects the log level from a log line by finding the first recognized
@@ -47,8 +48,12 @@ const ISO_RFC_REGEX =
 const SYSLOG_REGEX =
   /(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}/;
 
-// Unix epoch seconds: a standalone 10-digit number (seconds since 1970)
-const EPOCH_REGEX = /(?<!\d)\d{10}(?!\d)/;
+// Unix epoch seconds, at the start of the line or as the value of a time field.
+// Any other 10-digit number is more likely an ID.
+const EPOCH_REGEX =
+  /(?<=^\s?[[("]?|\b(?:ts|time|timestamp)"?\s?[=:]\s?"?)\d{10}(?:\.\d+)?(?!\w)/i;
+const MIN_EPOCH_SECONDS = 1_000_000_000; // 2001-09-09
+const MAX_CLOCK_SKEW_SECONDS = 86_400;
 
 /**
  * Extracts a timestamp from a log line. Tries formats in order:
@@ -85,11 +90,10 @@ export function extractTimestamp(
   // Try Unix epoch seconds
   const epochMatch = line.match(EPOCH_REGEX);
   if (epochMatch) {
-    const seconds = parseInt(epochMatch[0], 10);
-    const date = new Date(seconds * 1000);
-    if (!isNaN(date.getTime())) {
+    const seconds = parseFloat(epochMatch[0]);
+    if (seconds >= MIN_EPOCH_SECONDS && seconds <= Date.now() / 1000 + MAX_CLOCK_SKEW_SECONDS) {
       const remainingText = removeMatch(line, epochMatch);
-      return { timestamp: date, remainingText };
+      return { timestamp: new Date(seconds * 1000), remainingText };
     }
   }
 
@@ -184,10 +188,11 @@ export function normalizeTimestamp(date: Date, format: TimestampFormat): string 
 /**
  * Parses a raw log line into a structured LogEntry object.
  *
+ * - Drops the escape sequences and line ending that a terminal adds
  * - Generates a unique ID using crypto.randomUUID()
  * - Detects the log level via detectLevel()
  * - Extracts the timestamp via extractTimestamp(); falls back to receipt time (new Date())
- * - The message field is the remainingText from extractTimestamp, or the full raw line if no timestamp found
+ * - The message field is the remainingText from extractTimestamp, or the full line if no timestamp found
  */
 export function parseLine(
   raw: string,
@@ -196,11 +201,12 @@ export function parseLine(
   sourceColor: string
 ): LogEntry {
   const id = crypto.randomUUID();
-  const level = detectLevel(raw);
-  const extracted = extractTimestamp(raw);
+  const line = stripAnsi(raw).trimEnd();
+  const level = detectLevel(line);
+  const extracted = extractTimestamp(line);
 
   const timestamp = extracted ? extracted.timestamp : new Date();
-  const message = extracted ? extracted.remainingText : raw;
+  const message = extracted ? extracted.remainingText : line;
 
   return {
     id,
@@ -210,6 +216,6 @@ export function parseLine(
     timestamp,
     level,
     message,
-    rawText: raw,
+    rawText: line,
   };
 }
