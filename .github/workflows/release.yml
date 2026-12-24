@@ -17,7 +17,7 @@ jobs:
     steps:
       - name: Create draft release
         id: create
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { data } = await github.rest.repos.createRelease({
@@ -37,7 +37,7 @@ jobs:
                 '| Linux | `.deb` / `.AppImage` / `.rpm` |',
                 '| Windows | `.exe` / `.msi` |',
                 '',
-                '> macOS builds are unsigned. Right-click → Open to bypass Gatekeeper.',
+                '> macOS builds are unsigned. After the first launch is blocked, allow it in System Settings → Privacy & Security → Open Anyway.',
               ].join('\n'),
               draft: true,
               prerelease: context.ref.includes('-'),
@@ -75,24 +75,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
+        uses: pnpm/action-setup@v6
 
       - name: Get pnpm store path
         shell: bash
         run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Cache pnpm store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -132,7 +130,7 @@ jobs:
           tauriScript: pnpm tauri
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: true
-          args: ${{ matrix.tauri-args }}
+          args: --config src-tauri/tauri.release.conf.json ${{ matrix.tauri-args }}
 
   publish:
     name: Publish Release
@@ -140,7 +138,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Publish release
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.updateRelease({

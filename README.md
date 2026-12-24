@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Run Claude Code, Codex, Opencode, or any CLI tool side-by-side in a tiled terminal workspace with built-in code editing, task management, and multi-agent orchestration.
+  Run Claude Code, Codex, Gemini CLI, or any CLI tool side-by-side in a tiled terminal workspace with built-in code editing, task management, and multi-agent orchestration.
 </p>
 
 <p align="center">
@@ -42,24 +42,24 @@ It's built on [Tauri v2](https://tauri.app) (Rust backend) and React 19 — not 
 ## Features
 
 ### Multi-pane terminal workspace
-Split your screen into up to 16 terminal panes. Resize, drag-to-swap, and navigate between panes with keyboard shortcuts. Apply layout templates instantly.
+Split your screen as far as you like. Resize, drag-to-swap, and navigate between panes with keyboard shortcuts, or apply a layout template of up to 16 panes.
 
 <p align="center">
   <img src="docs/demo/quick_panes.gif" alt="Quick pane layout templates" width="720" />
 </p>
 
 ### Workspace tabs with persistence
-Each workspace tab has its own layout, pane configuration, and settings. Everything auto-saves to SQLite and restores on startup — pane titles, working directories, environment variables, and startup commands.
+Each workspace tab has its own layout, pane configuration, and settings. Everything auto-saves to SQLite and restores on startup: layout, pane titles, working directories, and startup commands.
 
 <p align="center">
   <img src="docs/demo/workspace.png" alt="Multi-workspace tabs" width="720" />
 </p>
 
 ### Built-in code viewer
-CodeMirror 6 editor with syntax highlighting for 20+ languages, search, line numbers, and save support. Open files from the file browser or drag them onto terminal panes.
+CodeMirror 6 editor with syntax highlighting for 15 languages, search, line numbers, and save support. Open files from the file browser, or drag one onto a terminal to insert its path.
 
 ### Task board
-Kanban board scoped per project. Create tasks, assign them to agents, and launch CLI commands directly from the board.
+Kanban board scoped per project. Create tasks and run them with Claude Code, Gemini CLI, or Codex directly from the board.
 
 <p align="center">
   <img src="docs/demo/kanban.png" alt="Kanban task board" width="720" />
@@ -78,18 +78,20 @@ Dark-first design with Subnautica as the default. Switch themes live from the se
 - **File browser** — tree view with git status indicators and drag-to-terminal
 - **Agent auto-launch** — configure startup commands per pane, auto-run on workspace open
 - **Swarm panel** — multi-agent orchestration with role-based presets
-- **Diff viewer** — review agent-generated code changes
-- **Keyboard-driven** — fully customizable keybindings, directional pane navigation (Ctrl+Arrow keys), and a shortcut sheet (Ctrl+/)
+- **Diff viewer** — review uncommitted changes, including new files
+- **Log dashboard** — stream and filter logs from files, containers, pods, and commands in one pane
+- **Attention alerts** — a notification when an agent in another pane rings the bell for input
+- **Keyboard-driven** — customizable keybindings, directional pane navigation (Ctrl+Arrow keys), and a shortcut sheet (Ctrl+/)
 - **Custom pane titles** — double-click to rename, persisted across restarts
-- **Inline images** — Sixel graphics protocol support via xterm.js
+- **Inline images** — Sixel and iTerm image protocols via xterm.js
 
 ## Quick Start
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs) (stable)
-- [Node.js](https://nodejs.org) 20+
-- [pnpm](https://pnpm.io) 9+
+- [Rust](https://rustup.rs) (stable, 1.88 or newer)
+- [Node.js](https://nodejs.org) 24 (22.13+ also works)
+- [pnpm](https://pnpm.io) 10
 - Platform dependencies per the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/)
 
 ### Run
@@ -114,10 +116,10 @@ The task runner and swarm features launch external CLI tools. Install whichever 
 | Agent | Install |
 |-------|---------|
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `npm i -g @anthropic-ai/claude-code` |
-| [Opencode](https://github.com/sst/opencode) | `npm i -g opencode-ai` |
 | [OpenAI Codex](https://github.com/openai/codex) | `npm i -g @openai/codex` |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `npm i -g @google/gemini-cli` |
 
-Any CLI tool that reads stdin/stdout works. Configure custom agent presets in the Swarm Panel.
+Any other CLI tool works too. Add it as a custom agent preset in the Swarm Panel.
 
 ## Tech Stack
 
@@ -126,7 +128,7 @@ Any CLI tool that reads stdin/stdout works. Configure custom agent presets in th
 | Desktop framework | [Tauri v2](https://tauri.app) |
 | Backend | Rust — `portable-pty`, `rusqlite`, `notify` |
 | Frontend | [React 19](https://react.dev) + [Zustand](https://zustand.docs.pmnd.rs) |
-| Terminal | [xterm.js](https://xtermjs.org) (WebGL) |
+| Terminal | [xterm.js](https://xtermjs.org) (WebGL, or the DOM renderer on macOS 26.5+) |
 | Code editor | [CodeMirror 6](https://codemirror.net) |
 | Database | SQLite (embedded) |
 
@@ -136,9 +138,10 @@ Contributions welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines.
 
 ```bash
 # Verify before submitting
-cargo check --manifest-path src-tauri/Cargo.toml
-pnpm exec tsc --noEmit
-pnpm exec vitest run
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+pnpm typecheck
+pnpm test
 ```
 
 ## License

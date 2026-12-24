@@ -8,7 +8,7 @@ Comparison of the 12 original requirements against the current implementation.
 **Status: ✅ Implemented**
 
 - Tauri v2 app with Rust backend and React 19 frontend
-- Builds on macOS, Windows, and Linux
+- Builds on macOS, Windows, and Linux. Windows is the least tested platform
 - Main window with TabBar and workspace restoration on startup
 - Standard window management (minimize, maximize, restore, close) via Tauri defaults
 
@@ -16,9 +16,9 @@ Comparison of the 12 original requirements against the current implementation.
 **Status: ✅ Implemented**
 
 - Create, rename, duplicate, delete workspaces (`workspaceStore.ts`)
-- TabBar with color indicators and drag-and-drop reordering
+- TabBar with drag-and-drop reordering. The workspace color shows in the status bar and on Home
 - Workspace switching restores layout and pane contents
-- New workspace initializes with a single home pane
+- Opening a folder starts with one terminal pane
 - Keyboard shortcuts: Ctrl+Tab/Ctrl+Shift+Tab for next/prev, Ctrl+1-9 for direct access
 
 ### Requirement 3: Workspace Persistence
@@ -26,30 +26,30 @@ Comparison of the 12 original requirements against the current implementation.
 
 - SQLite persistence via `rusqlite` (workspaces, panes, settings, keybindings, themes tables)
 - Auto-save on change (2s debounce) plus periodic 30s safety-net save
-- Stores workspace name, tab color, pane layout, pane types, working directories, env vars
-- Pane label, title, and taskId now persisted (fixed in this release)
-- Corrupt/missing DB detection with automatic recreation and user notification
+- Stores workspace name, tab color, pane layout, pane types, working directories, startup commands. Env vars are stored but have no UI yet
+- Pane label, title, and taskId are persisted
+- An unusable database is renamed to `turbine.db.broken-<n>` and replaced. This is logged, not shown in the app
 
 ### Requirement 4: Multi-Pane Layout
-**Status: ✅ Implemented**
+**Status: ⚠️ Partially Implemented**
 
-- Binary tree layout engine (`layoutEngine.ts`) with templates for 1–16 panes
+- Binary tree layout engine (`layoutEngine.ts`) with templates for 1 pane and even counts up to 16
 - Resize via drag handles between panes
 - Drag-and-drop pane rearrangement
-- Ctrl+D / Ctrl+Shift+D for horizontal/vertical splits
+- Ctrl+D splits in the direction the mouse position suggests, Ctrl+Shift+D always splits vertically
 - Pane close redistributes space to siblings
-- Minimum pane size enforcement (80×24)
+- ⚠️ No minimum pane size. Splits are only limited to 1-99%
 
 ### Requirement 5: Terminal Emulation
 **Status: ✅ Implemented**
 
-- xterm.js with WebGL addon for hardware-accelerated rendering
+- xterm.js with WebGL addon for hardware-accelerated rendering (DOM renderer on macOS 26.5+)
 - `portable-pty` in Rust for native shell processes
 - Full VT100/VT220/xterm escape sequence support via xterm.js
 - Configurable scrollback (default 10,000 lines)
 - Ctrl+F search within terminal panes (SearchAddon)
 - Text selection, copy/paste support
-- OSC 133 command block parsing and collapsible display
+- Commands from shells with OSC 133 integration are listed in a side panel
 
 ### Requirement 6: Rich Media Rendering in Terminal
 **Status: ⚠️ Partially Implemented**
@@ -57,36 +57,35 @@ Comparison of the 12 original requirements against the current implementation.
 - ✅ Sixel graphics protocol support via `@xterm/addon-image`
 - ✅ iTerm Image Protocol (IIP) support
 - ⚠️ Kitty graphics protocol: not directly supported (xterm-addon-image supports Sixel + IIP, not Kitty)
-- ✅ Image scaling to fit pane width
-- ✅ PNG, JPEG, GIF, WebP support
-- ⚠️ Video stream URL embedding: `MediaOverlay` component detects URLs but relies on basic `<video>` overlay rather than cell-positioned embedding
+- ✅ Inline PNG, JPEG, and GIF. WebP only opens in the media viewer
+- ⚠️ Video URLs in terminal output are detected and offered as a link, not played in place
 - ✅ Unsupported format placeholder (via `MediaViewer` component)
 
 ### Requirement 7: Broadcast Input Mode
 **Status: ✅ Implemented**
 
-- `useBroadcast` hook replicates keystrokes to all terminal panes in active workspace
+- `useBroadcast` hook replicates keystrokes to the ticked terminal panes of the active workspace
 - TabBar shows "BROADCAST" indicator when active
 - Toggle via Ctrl+Shift+B
-- ⚠️ Per-pane target selection UI not implemented — broadcast goes to all terminal panes in the workspace (the `broadcastTargets` Set exists in state but no UI to configure it)
+- Targets are picked in the Broadcast Targets panel
 
 ### Requirement 8: Built-in Code Viewer
 **Status: ✅ Implemented**
 
-- CodeMirror 6 with syntax highlighting for 20+ languages
+- CodeMirror 6 with syntax highlighting for 15 languages
 - Language detection from file extension (`languageDetect.ts`)
 - Line numbers
 - Ctrl+F search within files
 - Incremental loading for large files (512KB chunks)
 - Basic editing (insert, delete, modify)
-- Dirty indicator on pane tab
-- External file change detection with safe reload (fixed: now checks dirty state before reloading)
+- Dirty indicator on the file tab
+- External file changes reload the file unless it has unsaved edits
 
 ### Requirement 9: Agent Auto-Launch
 **Status: ✅ Implemented**
 
 - Per-pane startup command configuration via PaneToolbar
-- Auto-launch on workspace activation when `autoLaunch` is true
+- Auto-launch when the pane's shell starts and `autoLaunch` is true
 - Sequential launch with configurable delay (default 500ms)
 - Error display in affected pane terminal on failure
 - Per-pane enable/disable toggle
@@ -95,7 +94,7 @@ Comparison of the 12 original requirements against the current implementation.
 **Status: ✅ Implemented**
 
 - 11 built-in dark themes (Subnautica default)
-- Theme applies to all UI: TabBar, pane borders, terminal ANSI colors, code viewer
+- Theme applies to all UI: TabBar, pane borders, terminal ANSI colors. The code editor itself always uses One Dark
 - Custom theme JSON loading support
 - Theme preference persisted to SQLite and restored on startup
 
@@ -117,7 +116,8 @@ Comparison of the 12 original requirements against the current implementation.
 - ✅ `UpdateNotification` component with update/dismiss/retry UI
 - ✅ User can disable auto-update checks in settings
 - ✅ Updater signing pubkey is configured in `src-tauri/tauri.conf.json`
-- ⚠️ Release builds still require `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` GitHub secrets
+- ⚠️ Releases up to v0.1.6 did not include update files, so those versions have to be updated by hand once
+- Release builds need the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` GitHub secrets
 
 ## Bonus Features (Beyond Original Spec)
 
@@ -126,14 +126,15 @@ These features were added beyond the 12 original requirements:
 | Feature | Description |
 |---------|-------------|
 | **Home Screen** | Welcome screen with quick actions, workspace list, and folder opener |
-| **Task Board** | Kanban board (customizable columns) scoped per project, with drag-and-drop task management |
+| **Task Board** | Kanban board (custom columns can be added) scoped per project, with drag-and-drop task management |
 | **Swarm Panel** | Multi-agent orchestration: agent presets, workflow steps, run history, mailbox messages |
-| **Diff Viewer** | Git diff viewer for reviewing agent-generated code changes |
+| **Diff Viewer** | Uncommitted changes, including staged and new files |
 | **File Browser** | Side panel with tree view, git status indicators, file icons, and search |
 | **Agent Presets** | Configurable CLI templates for Claude Code, Gemini CLI, Codex, and custom agents |
 | **Activity Bar** | VS Code-style sidebar with file browser, task board, and swarm panel toggles |
-| **Notification Center** | Toast notifications for background process completion |
-| **Cross-Pane Search** | Ctrl+Shift+F to search terminal scrollback across all panes |
+| **Notification Center** | Toasts when a background process fails, and a native alert when an agent rings the bell |
+| **Log Dashboard** | Streams several log sources into one filterable list |
+| **Cross-Pane Search** | Ctrl+Shift+F to search terminal scrollback, optionally across all panes |
 | **Custom Pane Titles** | Double-click to rename any pane; titles now persisted across restarts |
 | **Pane Detach** | Detach a pane into its own new workspace tab |
 | **Context Menus** | Right-click menus for workspaces and terminal panes |
