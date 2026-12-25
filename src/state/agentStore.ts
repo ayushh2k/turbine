@@ -6,7 +6,6 @@ interface AgentState {
   presets: AgentPreset[];
   loadPresets: () => Promise<void>;
   savePreset: (preset: AgentPreset) => Promise<void>;
-  deletePreset: (id: string) => Promise<void>;
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
@@ -34,16 +33,6 @@ export const useAgentStore = create<AgentState>((set) => ({
       });
     } catch (e) {
       console.error('Failed to save agent preset', e);
-    }
-  },
-  deletePreset: async (id: string) => {
-    try {
-      await invoke('delete_agent_preset', { presetId: id });
-      set((state) => ({
-        presets: state.presets.filter((p) => p.id !== id),
-      }));
-    } catch (e) {
-      console.error('Failed to delete agent preset', e);
     }
   },
 }));

@@ -24,6 +24,8 @@ export interface PaneConfig {
   workingDirectory: string;
   startupCommand: string | null;
   autoLaunch: boolean;
+  /** The startup command is a one-off job (task or swarm agent), not part of the saved pane. */
+  runOnce?: boolean;
   envVars: Record<string, string>;
   label: string | null;
   title: string | null;

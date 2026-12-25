@@ -12,7 +12,7 @@ interface TerminalContextMenuProps {
   onSplitH: () => void;
   onSplitV: () => void;
   onClosePane: () => void;
-  onDetachPane: () => void;
+  onDetachPane?: () => void;
   hasSelection: boolean;
 }
 
@@ -80,10 +80,7 @@ export function TerminalContextMenu({
       label: '─',
       action: () => {},
     },
-    {
-      label: 'Detach to New Workspace',
-      action: onDetachPane,
-    },
+    ...(onDetachPane ? [{ label: 'Detach to New Workspace', action: onDetachPane }] : []),
   ];
 
   return <ContextMenu x={x} y={y} items={items} onClose={onClose} />;

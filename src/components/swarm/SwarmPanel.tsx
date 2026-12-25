@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useCallback, useState, useRef } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { useSwarmStore } from '../../state/swarmStore';
 import { useAgentStore } from '../../state/agentStore';
 import type { SwarmRun, SwarmAgent, MailboxMessage, AgentPreset, WorkflowStep } from '../../types';
 import { DEFAULT_AGENT_ROLES } from '../../types';
+import { parseDbTime } from '../../utils/dbTime';
 import { SwarmHistory } from './SwarmHistory';
+import { buildWorkflowSteps, type WorkflowStepDraft } from './workflowSteps';
 import './SwarmPanel.css';
 
 interface SwarmPanelProps {
@@ -15,7 +18,7 @@ interface SwarmPanelProps {
 
 function relativeTime(iso: string | null): string {
   if (!iso) return '';
-  const diff = Date.now() - new Date(iso).getTime();
+  const diff = Date.now() - parseDbTime(iso).getTime();
   const secs = Math.floor(diff / 1000);
   if (secs < 60) return `${secs}s ago`;
   const mins = Math.floor(secs / 60);
@@ -81,6 +84,8 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
   const startAdHocRun = useSwarmStore((s) => s.startAdHocRun);
   const spawnAgent = useSwarmStore((s) => s.spawnAgent);
   const killAgent = useSwarmStore((s) => s.killAgent);
+  const cancelRun = useSwarmStore((s) => s.cancelRun);
+  const resumeRun = useSwarmStore((s) => s.resumeRun);
   const deleteRun = useSwarmStore((s) => s.deleteRun);
   const postMessage = useSwarmStore((s) => s.postMessage);
   const initListeners = useSwarmStore((s) => s.initListeners);
@@ -89,12 +94,11 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
   const presets = useAgentStore((s) => s.presets);
   const loadPresets = useAgentStore((s) => s.loadPresets);
   const savePreset = useAgentStore((s) => s.savePreset);
-  const deletePreset = useAgentStore((s) => s.deletePreset);
 
   const [view, setView] = useState<ViewId>('runs');
   const [prompt, setPrompt] = useState('');
   const [userMessage, setUserMessage] = useState('');
-  const [workflowDraft, setWorkflowDraft] = useState<Array<{ presetId: string; promptOverride: string; parallel: boolean }>>([]);
+  const [workflowDraft, setWorkflowDraft] = useState<WorkflowStepDraft[]>([]);
 
   const projectRuns = useMemo(
     () => runs.filter((r) => r.project_path === projectPath),
@@ -149,26 +153,7 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
     if (workflowDraft.length === 0) return;
     const run = await startAdHocRun(projectPath, prompt || undefined, workspaceId, sourcePaneId);
 
-    const steps: WorkflowStep[] = workflowDraft.map((draft, i) => {
-      const dependsOn: string[] = [];
-      if (i > 0 && !draft.parallel) {
-        for (let j = i - 1; j >= 0; j--) {
-          dependsOn.push(`step-${j}`);
-          if (!workflowDraft[j].parallel) break;
-        }
-      }
-      return {
-        id: `step-${i}`,
-        swarm_run_id: run.id,
-        step_order: i,
-        preset_id: draft.presetId,
-        prompt_override: draft.promptOverride || null,
-        depends_on_json: JSON.stringify(dependsOn),
-        status: 'pending',
-        agent_id: null,
-      };
-    });
-
+    const steps = buildWorkflowSteps(run.id, workflowDraft);
     await saveWorkflowSteps(run.id, steps);
 
     for (const step of steps) {
@@ -185,6 +170,11 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
     setPrompt('');
     setView('runs');
   }, [projectPath, prompt, workflowDraft, startAdHocRun, spawnAgent, saveWorkflowSteps, presets, workspaceId, sourcePaneId]);
+
+  const handleDeletePreset = useCallback(async (presetId: string) => {
+    await invoke('delete_agent_preset', { presetId });
+    await loadPresets();
+  }, [loadPresets]);
 
   const handleSendMessage = useCallback(() => {
     if (!activeRunId || !userMessage.trim()) return;
@@ -301,7 +291,7 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
         <PresetEditor
           presets={presets}
           onSave={(p) => void savePreset(p)}
-          onDelete={(id) => void deletePreset(id)}
+          onDelete={handleDeletePreset}
           onClose={() => setView('runs')}
         />
       )}
@@ -359,7 +349,7 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
               {activeRun.status === 'Paused' && (
                 <button
                   className="swarm-panel__action-btn swarm-panel__action-btn--primary"
-                  onClick={() => void updateRunStatus(activeRun.id, 'Running', activeRun.current_role)}
+                  onClick={() => void resumeRun(activeRun.id)}
                 >
                   Resume
                 </button>
@@ -367,7 +357,7 @@ export function SwarmPanel({ projectPath, workspaceId, sourcePaneId = null, onFo
               {(activeRun.status === 'Running' || activeRun.status === 'Paused') && (
                 <button
                   className="swarm-panel__action-btn swarm-panel__action-btn--danger"
-                  onClick={() => void updateRunStatus(activeRun.id, 'Failed', null)}
+                  onClick={() => void cancelRun(activeRun.id)}
                 >
                   Cancel
                 </button>
@@ -644,8 +634,8 @@ function WorkflowBuilder({ presets, prompt, onPromptChange, steps, onStepsChange
   presets: AgentPreset[];
   prompt: string;
   onPromptChange: (v: string) => void;
-  steps: Array<{ presetId: string; promptOverride: string; parallel: boolean }>;
-  onStepsChange: (steps: Array<{ presetId: string; promptOverride: string; parallel: boolean }>) => void;
+  steps: WorkflowStepDraft[];
+  onStepsChange: (steps: WorkflowStepDraft[]) => void;
   onStart: () => void;
 }) {
   const addStep = () => {
@@ -754,7 +744,7 @@ function WorkflowBuilder({ presets, prompt, onPromptChange, steps, onStepsChange
 function PresetEditor({ presets, onSave, onDelete, onClose }: {
   presets: AgentPreset[];
   onSave: (preset: AgentPreset) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [editingPreset, setEditingPreset] = useState<AgentPreset | null>(null);
@@ -762,6 +752,12 @@ function PresetEditor({ presets, onSave, onDelete, onClose }: {
   const [role, setRole] = useState('');
   const [cmd, setCmd] = useState('');
   const [customRole, setCustomRole] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const handleDelete = (id: string) => {
+    setDeleteError(null);
+    onDelete(id).catch((e) => setDeleteError(String(e)));
+  };
 
   useEffect(() => {
     if (editingPreset) {
@@ -808,6 +804,8 @@ function PresetEditor({ presets, onSave, onDelete, onClose }: {
         Template variables: <code>{'{{prompt}}'}</code> <code>{'{{task.title}}'}</code> <code>{'{{task.description}}'}</code> <code>{'{{cwd}}'}</code>
       </div>
 
+      {deleteError && <div className="preset-editor__help" role="alert">{deleteError}</div>}
+
       <div className="preset-editor__list">
         {presets.map((p) => (
           <div
@@ -822,7 +820,7 @@ function PresetEditor({ presets, onSave, onDelete, onClose }: {
             <div className="preset-editor__item-cmd">{p.cli_command_template}</div>
             <button
               className="preset-editor__item-del"
-              onClick={(e) => { e.stopPropagation(); onDelete(p.id); }}
+              onClick={(e) => { e.stopPropagation(); handleDelete(p.id); }}
               title="Delete"
             >
               &times;

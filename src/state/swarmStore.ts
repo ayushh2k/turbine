@@ -2,12 +2,21 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import type { SwarmRun, SwarmAgent, MailboxMessage, SwarmStatus, WorkflowStep, Task } from '../types';
-import { drainPtyOutput } from '../utils/ptyData';
+import type { SwarmRun, SwarmAgent, AgentStatus, MailboxMessage, SwarmStatus, WorkflowStep, Task, Workspace } from '../types';
+import { attachPtyConsumer, flushPtyOutput } from '../utils/ptyData';
+import { usePtyStatusStore } from '../hooks/usePtyStatus';
+import { useWorkspaceStore } from './workspaceStore';
 
 const OUTPUT_BUFFER_MAX = 10 * 1024; // 10KB rolling buffer per agent
 let listenerInitPromise: Promise<void> | null = null;
-const processedAgentExits = new Set<string>();
+/** Agents whose process has ended but whose last output is still being read. */
+const exitingAgentIds = new Set<string>();
+const outputWatchers = new Map<string, () => void>();
+
+function unwatchOutput(paneId: string): void {
+  outputWatchers.get(paneId)?.();
+  outputWatchers.delete(paneId);
+}
 
 /** Strip ANSI escape sequences from raw PTY output. */
 function stripAnsi(text: string): string {
@@ -17,6 +26,20 @@ function stripAnsi(text: string): string {
     .replace(/\x1b[^[\]]/g, '')
     .replace(/\r(?!\n)/g, '')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+}
+
+function isLive(agent: SwarmAgent): boolean {
+  return agent.status === 'running' || agent.status === 'pending';
+}
+
+function statusForExit(exitCode: number | null): AgentStatus {
+  if (exitCode === null) return 'cancelled';
+  return exitCode === 0 ? 'completed' : 'failed';
+}
+
+function describeExit(exitCode: number | null): string {
+  if (exitCode === null) return 'ended without an exit code';
+  return exitCode === 0 ? 'completed successfully' : `failed (exit code: ${exitCode})`;
 }
 
 interface SwarmState {
@@ -52,7 +75,9 @@ interface SwarmState {
   // Agent execution
   spawnAgent: (runId: string, presetId: string, prompt: string | null, cwd: string, taskTitle?: string, taskDescription?: string) => Promise<SwarmAgent>;
   killAgent: (agentId: string) => Promise<void>;
-  restartAgent: (agent: SwarmAgent, cwd: string) => Promise<SwarmAgent>;
+  restartAgent: (agent: SwarmAgent) => Promise<SwarmAgent>;
+  cancelRun: (runId: string) => Promise<void>;
+  resumeRun: (runId: string) => Promise<void>;
 
   // Workflow
   saveWorkflowSteps: (runId: string, steps: WorkflowStep[]) => Promise<void>;
@@ -73,10 +98,122 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
       return { outputBuffers: next };
     });
   };
-  const drainSwarmOutput = (pane_id: string) =>
-    drainPtyOutput(pane_id, (bytes) => {
-      appendSwarmOutput(pane_id, new TextDecoder().decode(bytes));
+  const watchOutput = (paneId: string) => {
+    if (outputWatchers.has(paneId)) return;
+    const decoder = new TextDecoder();
+    outputWatchers.set(
+      paneId,
+      attachPtyConsumer(paneId, {
+        onBytes: (bytes) => appendSwarmOutput(paneId, decoder.decode(bytes, { stream: true })),
+      }),
+    );
+  };
+
+  const findAgent = (matches: (agent: SwarmAgent) => boolean) =>
+    [...get().agents.values()].flat().find(matches);
+
+  const updateAgents = (agentIds: string[], patch: Partial<SwarmAgent>) => {
+    set((s) => ({
+      agents: new Map(
+        [...s.agents].map(([runId, list]) => [
+          runId,
+          list.map((a) => (agentIds.includes(a.id) ? { ...a, ...patch } : a)),
+        ]),
+      ),
+    }));
+  };
+
+  /** Lists agents that the backend has recorded and queues a pane for each to run in. */
+  const addAgents = (runId: string, added: SwarmAgent[]) => {
+    if (added.length === 0) return;
+    added.forEach((agent) => watchOutput(agent.pane_id));
+    const { workspaces, activeWorkspaceId } = useWorkspaceStore.getState();
+    set((s) => {
+      const nextAgents = new Map(s.agents);
+      nextAgents.set(runId, [...(nextAgents.get(runId) ?? []), ...added]);
+      const startedIn = s.runWorkspaceIds.get(runId);
+      const workspaceId = workspaces.find((w) => w.id === startedIn)?.id ?? activeWorkspaceId;
+      const sourcePaneId = s.runSourcePaneIds.get(runId) ?? null;
+      const projectPath = s.runs.find((r) => r.id === runId)?.project_path;
+      const pendingAgentPanes = workspaceId && projectPath
+        ? [
+            ...s.pendingAgentPanes,
+            ...added.map((agent) => ({ agent, workspaceId, sourcePaneId, projectPath })),
+          ]
+        : s.pendingAgentPanes;
+      return { agents: nextAgents, pendingAgentPanes };
     });
+  };
+
+  /** Reads back what the engine decided about a run. */
+  const refreshRun = async (runId: string) => {
+    const projectPath = get().runs.find((r) => r.id === runId)?.project_path;
+    await Promise.all([
+      get().loadAgents(runId),
+      get().loadWorkflowSteps(runId),
+      projectPath ? get().loadRuns(projectPath) : null,
+    ]);
+  };
+
+  /**
+   * Shows live agents as cancelled while the backend ends them. This comes first so
+   * that an exit reported in the meantime is not taken for a result.
+   */
+  const cancelWhile = async <T>(agents: SwarmAgent[], end: () => Promise<T>): Promise<T> => {
+    const live = agents.filter(isLive);
+    const ids = live.map((a) => a.id);
+    updateAgents(ids, { status: 'cancelled', completed_at: new Date().toISOString() });
+    try {
+      const result = await end();
+      const openPanes = new Set(agentPaneIds(useWorkspaceStore.getState().workspaces));
+      for (const { pane_id } of live) {
+        unwatchOutput(pane_id);
+        // The backend reports no exit for a process it was asked to end.
+        if (openPanes.has(pane_id)) usePtyStatusStore.getState().setStatus(pane_id, 'errored', null);
+      }
+      return result;
+    } catch (e) {
+      live.forEach((a) => updateAgents([a.id], a));
+      throw e;
+    }
+  };
+
+  const handleExit = async (paneId: string, exitCode: number | null) => {
+    const agent = findAgent((a) => a.pane_id === paneId);
+    if (!agent || !isLive(agent) || exitingAgentIds.has(agent.id)) return;
+    const runId = agent.swarm_run_id;
+
+    // The exit event can overtake output that is still buffered in the backend.
+    exitingAgentIds.add(agent.id);
+    await flushPtyOutput(paneId);
+    exitingAgentIds.delete(agent.id);
+    if (!findAgent((a) => a.id === agent.id && isLive(a))) return;
+    unwatchOutput(paneId);
+
+    const rawOutput = get().outputBuffers.get(paneId) ?? '';
+    const outputSummary = rawOutput ? stripAnsi(rawOutput).slice(-4096) : null;
+    updateAgents([agent.id], {
+      status: statusForExit(exitCode),
+      exit_code: exitCode,
+      output_summary: outputSummary,
+      completed_at: new Date().toISOString(),
+    });
+
+    void get().postMessage(runId, agent.role, `Agent ${describeExit(exitCode)}.${outputSummary ? `\n\nOutput (last 500 chars):\n${outputSummary.slice(-500)}` : ''}`);
+
+    try {
+      const next = await invoke<SwarmAgent[]>('swarm_advance_run', {
+        runId,
+        completedAgentPaneId: paneId,
+        exitCode,
+        outputSummary,
+      });
+      addAgents(runId, next);
+      await refreshRun(runId);
+    } catch (e) {
+      console.error('Failed to advance swarm run', e);
+    }
+  };
 
   return {
   runs: [],
@@ -100,105 +237,12 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
     listenerInitPromise = (async () => {
       const unlisteners: UnlistenFn[] = [];
 
-      // Listen for PTY output from swarm agents
       const appWindow = getCurrentWebviewWindow();
-      const unlisten1 = await appWindow.listen<{ pane_id: string }>('pty_data_ready', (event) => {
-        const { pane_id } = event.payload;
-        if (!pane_id.startsWith('swarm-')) return;
-        drainSwarmOutput(pane_id);
-      });
-      unlisteners.push(unlisten1);
 
       // Listen for PTY exit events from swarm agents
       const unlisten2 = await appWindow.listen<{ pane_id: string; exit_code: number | null }>('pty_exit', (event) => {
         const { pane_id, exit_code } = event.payload;
-        if (!pane_id.startsWith('swarm-')) return;
-
-        const state = get();
-        // Find which agent this belongs to
-        for (const [runId, agentList] of state.agents) {
-          const agent = agentList.find((a) => a.pane_id === pane_id);
-          if (!agent) continue;
-          if (agent.status !== 'running' && agent.status !== 'pending') break;
-
-          const exitKey = `${runId}:${agent.id}`;
-          if (processedAgentExits.has(exitKey)) break;
-          processedAgentExits.add(exitKey);
-
-          const newStatus = (exit_code === 0 || exit_code === null) ? 'completed' : 'failed';
-          const rawOutput = state.outputBuffers.get(pane_id) ?? '';
-          const outputSummary = rawOutput ? stripAnsi(rawOutput).slice(-4096) : null;
-
-          const updatedAgent: SwarmAgent = {
-            ...agent,
-            status: newStatus,
-            exit_code: exit_code,
-            output_summary: outputSummary,
-            completed_at: new Date().toISOString(),
-          };
-
-          // Persist agent update
-          void invoke('save_swarm_agent', { agent: updatedAgent });
-
-          // Update agents in store
-          set((s) => {
-            const nextAgents = new Map(s.agents);
-            const list = nextAgents.get(runId) ?? [];
-            nextAgents.set(runId, list.map((a) => (a.id === agent.id ? updatedAgent : a)));
-            return { agents: nextAgents };
-          });
-
-          // Post a mailbox message about completion
-          const statusLabel = newStatus === 'completed' ? 'completed successfully' : `failed (exit code: ${exit_code})`;
-          void get().postMessage(runId, agent.role, `Agent ${statusLabel}.${outputSummary ? `\n\nOutput (last 500 chars):\n${outputSummary.slice(-500)}` : ''}`);
-
-          // Try to advance workflow (spawns next steps if any are ready)
-          const runSteps = get().workflowSteps.get(runId) ?? [];
-          if (runSteps.length > 0) {
-            // Workflow run — use engine to advance
-            void invoke<SwarmAgent[]>('swarm_advance_run', {
-              runId,
-              completedAgentPaneId: pane_id,
-              exitCode: exit_code,
-              outputSummary: outputSummary,
-            }).then((newAgents) => {
-              if (newAgents.length > 0) {
-                set((s) => {
-                  const nextAgents = new Map(s.agents);
-                  const list = nextAgents.get(runId) ?? [];
-                  nextAgents.set(runId, [...list, ...newAgents]);
-                  const workspaceId = s.runWorkspaceIds.get(runId);
-                  const sourcePaneId = s.runSourcePaneIds.get(runId) ?? null;
-                  const projectPath = s.runs.find((r) => r.id === runId)?.project_path;
-                  const pendingAgentPanes = workspaceId && projectPath
-                    ? [
-                        ...s.pendingAgentPanes,
-                        ...newAgents.map((agent) => ({ agent, workspaceId, sourcePaneId, projectPath })),
-                      ]
-                    : s.pendingAgentPanes;
-                  return { agents: nextAgents, pendingAgentPanes };
-                });
-              }
-              // Reload run state to get updated status
-              void get().loadAgents(runId);
-              void get().loadWorkflowSteps(runId);
-              const projectPath = get().runs.find((r) => r.id === runId)?.project_path;
-              if (projectPath) {
-                void get().loadRuns(projectPath);
-              }
-            }).catch((e) => console.error('Failed to advance workflow', e));
-          } else {
-            // Non-workflow run — check if all agents done
-            const updatedList = (get().agents.get(runId) ?? []);
-            const allDone = updatedList.every((a) => a.status === 'completed' || a.status === 'failed' || a.status === 'cancelled');
-            if (allDone) {
-              const anyFailed = updatedList.some((a) => a.status === 'failed');
-              void get().updateRunStatus(runId, anyFailed ? 'Failed' : 'Completed', null);
-            }
-          }
-
-          break;
-        }
+        if (pane_id.startsWith('swarm-')) void handleExit(pane_id, exit_code);
       });
       unlisteners.push(unlisten2);
 
@@ -220,7 +264,9 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
   loadRuns: async (projectPath) => {
     try {
       const runs = await invoke<SwarmRun[]>('load_swarm_runs', { projectPath });
-      set({ runs });
+      set((s) => ({
+        runs: [...s.runs.filter((r) => r.project_path !== projectPath), ...runs],
+      }));
     } catch (e) {
       console.error('Failed to load swarm runs', e);
     }
@@ -336,6 +382,7 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
   deleteRun: async (runId) => {
     try {
       await invoke('delete_swarm_run', { runId });
+      get().agents.get(runId)?.forEach((a) => unwatchOutput(a.pane_id));
       set((s) => {
         const nextAgents = new Map(s.agents);
         nextAgents.delete(runId);
@@ -374,62 +421,48 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
       taskDescription: taskDescription ?? null,
     });
 
-    // Kick a drain in case the agent's first output landed before any
-    // data-ready signal could be observed.
-    drainSwarmOutput(agent.pane_id);
-
+    addAgents(runId, [agent]);
     set((s) => {
-      const nextAgents = new Map(s.agents);
-      const list = nextAgents.get(runId) ?? [];
-      nextAgents.set(runId, [...list, agent]);
       const nextOutputBuffers = new Map(s.outputBuffers);
       nextOutputBuffers.set(agent.pane_id, '');
-      const workspaceId = s.runWorkspaceIds.get(runId);
-      const sourcePaneId = s.runSourcePaneIds.get(runId) ?? null;
-      const projectPath = s.runs.find((r) => r.id === runId)?.project_path;
-      const pendingAgentPanes = workspaceId && projectPath
-        ? [...s.pendingAgentPanes, { agent, workspaceId, sourcePaneId, projectPath }]
-        : s.pendingAgentPanes;
 
       // Also update the run status to Running
       const nextRuns = s.runs.map((r) =>
         r.id === runId ? { ...r, status: 'Running' as SwarmStatus, current_role: agent.role } : r,
       );
 
-      return { agents: nextAgents, outputBuffers: nextOutputBuffers, pendingAgentPanes, runs: nextRuns };
+      return { outputBuffers: nextOutputBuffers, runs: nextRuns };
     });
+
+    // The backend has linked the agent to its step, if the run has any.
+    if (get().workflowSteps.get(runId)?.length) await get().loadWorkflowSteps(runId);
 
     return agent;
   },
 
   killAgent: async (agentId) => {
-    await invoke('swarm_kill_agent', { agentId });
-
-    set((s) => {
-      const nextAgents = new Map(s.agents);
-      for (const [runId, list] of nextAgents) {
-        const updated = list.map((a) =>
-          a.id === agentId ? { ...a, status: 'cancelled' as const, completed_at: new Date().toISOString() } : a,
-        );
-        nextAgents.set(runId, updated);
-      }
-      return { agents: nextAgents };
-    });
+    const agent = findAgent((a) => a.id === agentId);
+    await cancelWhile(agent ? [agent] : [], () => invoke('swarm_kill_agent', { agentId }));
+    if (agent) await refreshRun(agent.swarm_run_id);
   },
 
-  restartAgent: async (agent, cwd) => {
-    // Kill existing if still running
-    if (agent.status === 'running') {
-      await get().killAgent(agent.id);
-    }
-
-    // Spawn a new agent with the same preset
-    return get().spawnAgent(
-      agent.swarm_run_id,
-      agent.preset_id ?? '',
-      null,
-      cwd,
+  restartAgent: async (agent) => {
+    const next = await cancelWhile([agent], () =>
+      invoke<SwarmAgent>('swarm_restart_agent', { agentId: agent.id }),
     );
+    addAgents(agent.swarm_run_id, [next]);
+    await refreshRun(agent.swarm_run_id);
+    return next;
+  },
+
+  cancelRun: async (runId) => {
+    await cancelWhile(get().agents.get(runId) ?? [], () => invoke('swarm_cancel_run', { runId }));
+    await refreshRun(runId);
+  },
+
+  resumeRun: async (runId) => {
+    addAgents(runId, await invoke<SwarmAgent[]>('swarm_resume_run', { runId }));
+    await refreshRun(runId);
   },
 
   saveWorkflowSteps: async (runId, steps) => {
@@ -454,4 +487,26 @@ export const useSwarmStore = create<SwarmState>((set, get) => {
     }
   },
   };
+});
+
+function agentPaneIds(workspaces: Workspace[]): string[] {
+  return workspaces
+    .flatMap((w) => w.panes)
+    .filter((p) => p.type === 'terminal' && p.id.startsWith('swarm-'))
+    .map((p) => p.id);
+}
+
+// The backend reports no exit for a pane that was closed, so an agent that lost its
+// pane while it was working is noticed here.
+useWorkspaceStore.subscribe((state, previous) => {
+  if (state.workspaces === previous.workspaces) return;
+  const open = new Set(agentPaneIds(state.workspaces));
+  const closed = agentPaneIds(previous.workspaces).filter((id) => !open.has(id));
+  if (closed.length === 0) return;
+
+  const { agents, killAgent } = useSwarmStore.getState();
+  for (const agent of [...agents.values()].flat()) {
+    if (!closed.includes(agent.pane_id) || !isLive(agent) || exitingAgentIds.has(agent.id)) continue;
+    killAgent(agent.id).catch((e) => console.error('Failed to cancel swarm agent', e));
+  }
 });

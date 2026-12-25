@@ -518,6 +518,7 @@ function LeafPane({
           env={pane.envVars}
           startupCommand={pane.startupCommand}
           autoLaunch={pane.autoLaunch}
+          runOnce={pane.runOnce}
           isFocused={isFocused}
           onFocus={handleFocusPane}
           broadcastWrite={broadcastWrite}

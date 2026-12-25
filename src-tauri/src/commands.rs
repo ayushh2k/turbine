@@ -442,6 +442,7 @@ pub fn delete_task(db: State<'_, DbState>, task_id: String) -> Result<(), String
 
 use crate::types::{AgentPreset, SwarmRun, SwarmAgent, WorkflowStep, MailboxMessage};
 use crate::pty_manager::PtyManager;
+use crate::swarm_engine;
 
 #[tauri::command]
 pub fn save_agent_preset(db: State<'_, DbState>, preset: AgentPreset) -> Result<(), String> {
@@ -488,12 +489,7 @@ pub fn load_agent_presets(db: State<'_, DbState>) -> Result<Vec<AgentPreset>, St
 #[tauri::command]
 pub fn delete_agent_preset(db: State<'_, DbState>, preset_id: String) -> Result<(), String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM agent_presets WHERE id = ?1",
-        rusqlite::params![preset_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    swarm_engine::delete_preset(&conn, &preset_id)
 }
 
 #[tauri::command]
@@ -619,15 +615,6 @@ fn resolve_template(template: &str, vars: &std::collections::HashMap<&str, &str>
     result
 }
 
-fn build_agent_pane_id(run_id: &str, role: &str, suffix: &str) -> String {
-    format!(
-        "swarm-{}-{}-{}",
-        &run_id[..8.min(run_id.len())],
-        role.to_lowercase(),
-        suffix
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn swarm_spawn_agent(
@@ -673,78 +660,40 @@ pub fn swarm_spawn_agent(
 
     let resolved_command = resolve_template(&preset.cli_command_template, &vars);
 
-    let agent_id = uuid::Uuid::new_v4().to_string();
     let linked_step = if let Some(step_id) = workflow_step_id.as_deref() {
         Some(
             conn.prepare(
-                "SELECT id, step_order FROM workflow_steps
+                "SELECT id FROM workflow_steps
                  WHERE id = ?1 AND swarm_run_id = ?2 AND status = 'pending' AND agent_id IS NULL",
             )
             .map_err(|e| e.to_string())?
             .query_row(rusqlite::params![step_id, run_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))
+                row.get::<_, String>(0)
             })
             .map_err(|e| format!("Workflow step not ready to spawn: {e}"))?,
         )
     } else {
         conn.prepare(
-            "SELECT id, step_order FROM workflow_steps
+            "SELECT id FROM workflow_steps
              WHERE swarm_run_id = ?1 AND preset_id = ?2 AND status = 'pending' AND agent_id IS NULL AND depends_on_json = '[]'
              ORDER BY step_order ASC
              LIMIT 1",
         )
         .map_err(|e| e.to_string())?
-        .query_row(rusqlite::params![run_id, preset.id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))
-        })
+        .query_row(rusqlite::params![run_id, preset.id], |row| row.get::<_, String>(0))
         .ok()
     };
 
-    let pane_id = match linked_step.as_ref() {
-        Some((_, step_order)) => build_agent_pane_id(&run_id, &preset.role, &step_order.to_string()),
-        None => build_agent_pane_id(&run_id, &preset.role, &agent_id[..8.min(agent_id.len())]),
-    };
-
-    // Create agent record
-    let agent = SwarmAgent {
-        id: agent_id.clone(),
-        swarm_run_id: run_id.clone(),
-        preset_id: Some(preset_id),
-        pane_id: pane_id.clone(),
-        role: preset.role.clone(),
-        command: resolved_command.clone(),
-        status: "running".to_string(),
-        exit_code: None,
-        output_summary: None,
-        started_at: None, // DB uses datetime('now') default
-        completed_at: None,
-    };
-
-    conn.execute(
-        "INSERT INTO swarm_agents (id, swarm_run_id, preset_id, pane_id, role, command, status, started_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
-        rusqlite::params![agent.id, agent.swarm_run_id, agent.preset_id, agent.pane_id, agent.role, agent.command, agent.status],
-    )
-    .map_err(|e| e.to_string())?;
-
-    if let Some((step_id, _)) = linked_step {
-        conn.execute(
-            "UPDATE workflow_steps SET status = 'running', agent_id = ?1 WHERE id = ?2",
-            rusqlite::params![agent.id, step_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    // Update the run status to Running
-    conn.execute(
-        "UPDATE swarm_runs SET status = 'Running', current_role = ?1, updated_at = datetime('now') WHERE id = ?2",
-        rusqlite::params![preset.role, run_id],
-    )
-    .map_err(|e| e.to_string())?;
-
     let _ = (cwd, env);
 
-    Ok(agent)
+    swarm_engine::start_agent(
+        &conn,
+        &run_id,
+        Some(&preset.id),
+        &preset.role,
+        &resolved_command,
+        linked_step.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -753,28 +702,11 @@ pub fn swarm_kill_agent(
     db: State<'_, DbState>,
     pty_state: State<'_, PtyManager>,
 ) -> Result<(), String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
-
-    // Get the pane_id for this agent
-    let pane_id: String = conn
-        .prepare("SELECT pane_id FROM swarm_agents WHERE id = ?1")
-        .map_err(|e| e.to_string())?
-        .query_row(rusqlite::params![agent_id], |row| row.get(0))
-        .map_err(|e| format!("Agent not found: {e}"))?;
-
-    // Update agent status
-    conn.execute(
-        "UPDATE swarm_agents SET status = 'cancelled', completed_at = datetime('now') WHERE id = ?1",
-        rusqlite::params![agent_id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    drop(conn);
-
-    // Kill the PTY process
-    pty_state.kill_by_pane_id(&pane_id)?;
-
-    Ok(())
+    let pane_id = {
+        let mut conn = db.lock().map_err(|e| e.to_string())?;
+        swarm_engine::stop_agent(&mut conn, &agent_id)?
+    };
+    pty_state.kill_by_pane_id(&pane_id)
 }
 
 #[tauri::command]
@@ -998,27 +930,8 @@ pub fn delete_filter_preset(
 
 #[tauri::command]
 pub fn save_workflow_steps(db: State<'_, DbState>, steps: Vec<WorkflowStep>) -> Result<(), String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
-    for step in &steps {
-        conn.execute(
-            "INSERT INTO workflow_steps (id, swarm_run_id, step_order, preset_id, prompt_override, depends_on_json, status, agent_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                swarm_run_id = excluded.swarm_run_id,
-                step_order = excluded.step_order,
-                preset_id = excluded.preset_id,
-                prompt_override = excluded.prompt_override,
-                depends_on_json = excluded.depends_on_json,
-                status = excluded.status,
-                agent_id = excluded.agent_id",
-            rusqlite::params![
-                step.id, step.swarm_run_id, step.step_order, step.preset_id,
-                step.prompt_override, step.depends_on_json, step.status, step.agent_id
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    swarm_engine::save_steps(&mut conn, &steps)
 }
 
 #[tauri::command]

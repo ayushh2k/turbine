@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import type {
   LogSourceConfig,
   LogSourceType,
@@ -60,7 +59,8 @@ export function generateCommand(source: LogSourceConfig): string {
   switch (source.sourceType) {
     case 'local_file': {
       const params = source.params as LocalFileParams;
-      return `tail -f ${params.filePath}`;
+      // -F keeps following the path when the log is rotated.
+      return `tail -F ${params.filePath}`;
     }
 
     case 'docker_container': {
@@ -122,74 +122,9 @@ export function generateCommand(source: LogSourceConfig): string {
 }
 
 /**
- * Generates the synthetic pane ID used to identify a log source's PTY process.
- * Format: `log_{dashboardPaneId}_{sourceIndex}`
+ * Generates the pane ID of a log source's PTY process: `log_{dashboardPaneId}_{sourceId}`.
+ * The backend gives PTYs with the `log_` prefix a buffer that drops its oldest output.
  */
-export function getSyntheticPaneId(dashboardPaneId: string, sourceIndex: number): string {
-  return `log_${dashboardPaneId}_${sourceIndex}`;
-}
-
-/**
- * Starts a log source by spawning a PTY process and writing the generated command to it.
- * Returns the synthetic pane ID used to identify this source's PTY.
- */
-export async function startSource(
-  dashboardPaneId: string,
-  source: LogSourceConfig,
-  sourceIndex: number
-): Promise<string> {
-  const syntheticPaneId = getSyntheticPaneId(dashboardPaneId, sourceIndex);
-  const command = generateCommand(source);
-
-  // Spawn an interactive shell PTY for this log source
-  await invoke<boolean>('pty_spawn', {
-    paneId: syntheticPaneId,
-    cwd: null,
-    env: null,
-    shell: null,
-    cols: 80,
-    rows: 24,
-  });
-
-  // Write the generated command to the PTY to start streaming logs
-  const encoder = new TextEncoder();
-  await invoke('pty_write', {
-    paneId: syntheticPaneId,
-    data: Array.from(encoder.encode(`${command}\n`)),
-  });
-
-  return syntheticPaneId;
-}
-
-/**
- * Stops a log source by killing its PTY process.
- */
-export async function stopSource(syntheticPaneId: string): Promise<void> {
-  await invoke('pty_kill', { paneId: syntheticPaneId });
-}
-
-/**
- * Stops all log sources for a given dashboard pane by killing all associated PTY processes.
- */
-export async function stopAllSources(dashboardPaneId: string, sourceCount: number): Promise<void> {
-  const killPromises: Promise<unknown>[] = [];
-  for (let i = 0; i < sourceCount; i++) {
-    const syntheticPaneId = getSyntheticPaneId(dashboardPaneId, i);
-    killPromises.push(invoke('pty_kill', { paneId: syntheticPaneId }).catch(() => {}));
-  }
-  await Promise.all(killPromises);
-}
-
-/**
- * Restarts a log source by stopping and then starting it again.
- * Returns the synthetic pane ID.
- */
-export async function restartSource(
-  dashboardPaneId: string,
-  source: LogSourceConfig,
-  sourceIndex: number
-): Promise<string> {
-  const syntheticPaneId = getSyntheticPaneId(dashboardPaneId, sourceIndex);
-  await stopSource(syntheticPaneId).catch(() => {});
-  return startSource(dashboardPaneId, source, sourceIndex);
+export function getSyntheticPaneId(dashboardPaneId: string, sourceId: string): string {
+  return `log_${dashboardPaneId}_${sourceId}`;
 }

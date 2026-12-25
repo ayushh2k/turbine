@@ -47,6 +47,52 @@ function toRustPreset(preset: FilterPreset): RustFilterPreset {
   };
 }
 
+/** Names and saves the current filter. A browser prompt() does nothing in the macOS webview. */
+function SavePresetForm({ onSave }: { onSave: (name: string) => Promise<void> }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [failed, setFailed] = useState(false);
+
+  if (!isOpen) {
+    return (
+      <button className="log-toolbar__preset-save" onClick={() => setIsOpen(true)}>
+        + Save current filter
+      </button>
+    );
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+    setFailed(false);
+    try {
+      await onSave(trimmedName);
+    } catch {
+      setFailed(true);
+    }
+  };
+
+  return (
+    <form className="log-toolbar__filter-wrap" onSubmit={handleSubmit}>
+      <input
+        className="log-toolbar__filter-input"
+        type="text"
+        placeholder="Preset name"
+        aria-label="Preset name"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        autoFocus
+      />
+      {failed && (
+        <div className="log-toolbar__filter-error" role="alert">
+          Not saved. Press Enter to try again.
+        </div>
+      )}
+    </form>
+  );
+}
+
 interface LogToolbarProps {
   paneId: string;
   workspaceId: string;
@@ -58,7 +104,7 @@ export function LogToolbar({ paneId, workspaceId, onOpenSourcePanel }: LogToolba
   const setFilter = useLogDashboardStore((s) => s.setFilter);
   const setPaused = useLogDashboardStore((s) => s.setPaused);
 
-  const [filterText, setFilterText] = useState('');
+  const [filterText, setFilterText] = useState(dashboard?.filter.regex ?? '');
   const [filterError, setFilterError] = useState<string | null>(null);
   const [presets, setPresets] = useState<FilterPreset[]>([]);
   const [showPresets, setShowPresets] = useState(false);
@@ -140,10 +186,7 @@ export function LogToolbar({ paneId, workspaceId, onOpenSourcePanel }: LogToolba
     [paneId, setFilter],
   );
 
-  const handleSavePreset = useCallback(async () => {
-    const name = prompt('Preset name:');
-    if (!name) return;
-
+  const handleSavePreset = useCallback(async (name: string) => {
     const preset: FilterPreset = {
       id: crypto.randomUUID(),
       workspaceId,
@@ -153,12 +196,8 @@ export function LogToolbar({ paneId, workspaceId, onOpenSourcePanel }: LogToolba
       sources: Array.from(dashboard?.filter.sources ?? []),
     };
 
-    try {
-      await invoke('save_filter_preset', { preset: toRustPreset(preset) });
-      setPresets((prev) => [...prev, preset]);
-    } catch {
-      // Failed to save — silently ignore
-    }
+    await invoke('save_filter_preset', { preset: toRustPreset(preset) });
+    setPresets((prev) => [...prev, preset]);
     setShowPresets(false);
   }, [workspaceId, dashboard?.filter]);
 
@@ -260,9 +299,7 @@ export function LogToolbar({ paneId, workspaceId, onOpenSourcePanel }: LogToolba
                 </button>
               </div>
             ))}
-            <button className="log-toolbar__preset-save" onClick={handleSavePreset}>
-              + Save current filter
-            </button>
+            <SavePresetForm onSave={handleSavePreset} />
           </div>
         )}
       </div>

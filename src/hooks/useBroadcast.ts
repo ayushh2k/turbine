@@ -19,8 +19,8 @@ export function useBroadcast(focusedPaneId: string | null, targetPaneIds: string
       const dataArray = Array.from(data);
 
       if (broadcastMode && broadcastTargets.size > 0) {
-        // Fan out to all broadcast targets + focused pane
-        const targets = new Set(broadcastTargets);
+        // Targets picked in another workspace stay selected there but are out of sight here.
+        const targets = new Set(targetPaneIds.filter((paneId) => broadcastTargets.has(paneId)));
         targets.add(focusedPaneId);
 
         // Fire all writes concurrently for minimal latency (<16ms target)
@@ -33,7 +33,7 @@ export function useBroadcast(focusedPaneId: string | null, targetPaneIds: string
         invoke('pty_write', { paneId: focusedPaneId, data: dataArray }).catch(() => {});
       }
     },
-    [focusedPaneId, broadcastMode, broadcastTargets],
+    [focusedPaneId, targetPaneIds, broadcastMode, broadcastTargets],
   );
 
   const toggleBroadcast = useCallback(() => {

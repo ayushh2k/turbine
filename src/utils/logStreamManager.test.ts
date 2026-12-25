@@ -30,6 +30,21 @@ describe('generateCommand flood guards', () => {
   });
 });
 
+describe('generateCommand for local files', () => {
+  it('follows a rotated log by name', () => {
+    const cmd = generateCommand({
+      id: 's',
+      paneId: 'p',
+      sourceType: 'local_file',
+      displayName: 'f',
+      color: null,
+      params: { filePath: '/var/log/app.log' },
+      sortOrder: 0,
+    });
+    expect(cmd).toBe('tail -F /var/log/app.log');
+  });
+});
+
 describe('log source wire mapping', () => {
   const source: LogSourceConfig = {
     id: 'src-1',

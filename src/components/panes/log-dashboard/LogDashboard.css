@@ -282,11 +282,12 @@
 
 /* ─── Entry Row ─────────────────────────────────────────────────────────── */
 
+/* The list counts on exactly 28px (ROW_HEIGHT): 4 + 20 + 3 and the border. */
 .log-entry-row {
   display: flex;
   align-items: flex-start;
-  padding: 4px 10px;
-  min-height: 28px;
+  padding: 4px 10px 3px;
+  height: 28px;
   cursor: pointer;
   border-bottom: 1px solid rgba(255, 255, 255, 0.02);
   transition: background 0.08s;
@@ -300,6 +301,7 @@
 }
 
 .log-entry-row--expanded {
+  height: auto;
   flex-direction: column;
   gap: 6px;
   background: rgba(255, 255, 255, 0.02);
@@ -310,7 +312,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 20px;
+  height: 20px;
 }
 
 .log-entry-row__source-badge {
@@ -318,6 +320,7 @@
   align-items: center;
   padding: 1px 6px;
   font-size: 10px;
+  line-height: 18px;
   font-weight: 600;
   border-radius: 3px;
   white-space: nowrap;
@@ -337,6 +340,7 @@
   align-items: center;
   padding: 1px 5px;
   font-size: 10px;
+  line-height: 18px;
   font-weight: 700;
   border-radius: 3px;
   text-transform: uppercase;

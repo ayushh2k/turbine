@@ -1,3 +1,4 @@
+pub mod bell;
 pub mod commands;
 pub mod db;
 pub mod debug_bridge;
@@ -80,6 +81,9 @@ pub fn run() {
             commands::load_filter_presets,
             commands::delete_filter_preset,
             swarm_engine::swarm_advance_run,
+            swarm_engine::swarm_resume_run,
+            swarm_engine::swarm_cancel_run,
+            swarm_engine::swarm_restart_agent,
             commands::save_settings,
             commands::load_settings,
             commands::save_theme,

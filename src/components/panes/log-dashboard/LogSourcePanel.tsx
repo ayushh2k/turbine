@@ -1,8 +1,7 @@
 import { useState, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import type { LogSourceConfig, LogSourceType, SourceStatus } from '../../../types';
+import type { LogSourceConfig, LogSourceType } from '../../../types';
 import { useLogDashboardStore } from '../../../state/logDashboardStore';
-import { toRustLogSource } from '../../../utils/logStreamManager';
+import { addLogSource, removeLogSource, startLogSource } from '../../../state/logSources';
 
 const SOURCE_TYPES: { value: LogSourceType; label: string }[] = [
   { value: 'local_file', label: 'Local File' },
@@ -23,19 +22,10 @@ const MAX_SOURCES = 20;
 interface LogSourcePanelProps {
   paneId: string;
   onClose: () => void;
-  sourceStatuses?: Map<string, SourceStatus>;
-  onReconnect?: (sourceId: string) => void;
 }
 
-export function LogSourcePanel({
-  paneId,
-  onClose,
-  sourceStatuses,
-  onReconnect,
-}: LogSourcePanelProps) {
+export function LogSourcePanel({ paneId, onClose }: LogSourcePanelProps) {
   const dashboard = useLogDashboardStore((s) => s.dashboards.get(paneId));
-  const addSource = useLogDashboardStore((s) => s.addSource);
-  const removeSource = useLogDashboardStore((s) => s.removeSource);
 
   const sources = dashboard?.sources ?? [];
 
@@ -116,7 +106,7 @@ export function LogSourcePanel({
     }
   }, [sourceType, displayName, filePath, containerName, sshHost, sshRemotePath, podName, unitName, customCommand]);
 
-  const handleAddSource = useCallback(async () => {
+  const handleAddSource = useCallback(() => {
     if (!isFormValid() || isAtLimit) return;
 
     const newSource: LogSourceConfig = {
@@ -129,27 +119,8 @@ export function LogSourcePanel({
       sortOrder: sources.length,
     };
 
-    const added = addSource(paneId, newSource);
-    if (added) {
-      // Persist sources
-      const updatedSources = [...sources, newSource];
-      invoke('save_log_sources', { paneId, sources: updatedSources.map(toRustLogSource) }).catch(() => {});
-      resetForm();
-    }
-  }, [paneId, sourceType, displayName, color, buildParams, sources, addSource, isFormValid, isAtLimit, resetForm]);
-
-  const handleRemoveSource = useCallback(
-    async (sourceId: string) => {
-      removeSource(paneId, sourceId);
-      const updatedSources = sources.filter((s) => s.id !== sourceId);
-      invoke('save_log_sources', { paneId, sources: updatedSources.map(toRustLogSource) }).catch(() => {});
-    },
-    [paneId, sources, removeSource],
-  );
-
-  const getSourceStatus = (sourceId: string): SourceStatus => {
-    return sourceStatuses?.get(sourceId) ?? 'stopped';
-  };
+    if (addLogSource(paneId, newSource)) resetForm();
+  }, [paneId, sourceType, displayName, color, buildParams, sources.length, isFormValid, isAtLimit, resetForm]);
 
   return (
     <div className="log-source-panel-overlay">
@@ -170,7 +141,7 @@ export function LogSourcePanel({
         <div className="log-source-panel__body">
           {/* Existing sources */}
           {sources.map((source) => {
-            const status = getSourceStatus(source.id);
+            const status = dashboard?.sourceStatuses.get(source.id) ?? 'stopped';
             return (
               <div key={source.id} className="log-source-panel__source-item">
                 <div className="log-source-panel__source-header">
@@ -179,17 +150,17 @@ export function LogSourcePanel({
                   <span className="log-source-panel__source-type">{source.sourceType.replace('_', ' ')}</span>
                 </div>
                 <div className="log-source-panel__source-actions">
-                  {status === 'error' && onReconnect && (
+                  {(status === 'error' || status === 'stopped') && (
                     <button
                       className="log-source-panel__source-action-btn log-source-panel__source-action-btn--reconnect"
-                      onClick={() => onReconnect(source.id)}
+                      onClick={() => startLogSource(paneId, source)}
                     >
                       Reconnect
                     </button>
                   )}
                   <button
                     className="log-source-panel__source-action-btn log-source-panel__source-action-btn--danger"
-                    onClick={() => handleRemoveSource(source.id)}
+                    onClick={() => removeLogSource(paneId, source.id)}
                   >
                     Remove
                   </button>

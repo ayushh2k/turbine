@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { LogEntry, TimestampFormat } from '../../../types';
 import { LogEntryRow } from './LogEntryRow';
-
-const ROW_HEIGHT = 28;
-const OVERSCAN = 20;
+import { ROW_HEIGHT, visibleRange } from './visibleRange';
 
 interface LogVirtualListProps {
   entries: LogEntry[];
@@ -25,8 +23,10 @@ export function LogVirtualList({
   const containerRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
   const isUserScrolling = useRef(false);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
 
-  // Calculate total height (expanded rows are taller)
+  // Expanded rows are taller
   const getRowHeight = useCallback(
     (index: number) => {
       const entry = entries[index];
@@ -40,33 +40,28 @@ export function LogVirtualList({
     [entries, expandedIds],
   );
 
-  // Get cumulative offset for a given index
-  const getOffsetForIndex = useCallback(
-    (targetIndex: number) => {
-      let offset = 0;
-      for (let i = 0; i < targetIndex; i++) {
-        offset += getRowHeight(i);
-      }
-      return offset;
-    },
-    [getRowHeight],
-  );
-
-  // With no expanded rows every row is ROW_HEIGHT, so all offset math collapses
-  // to arithmetic — the O(n) scans below only run while something is expanded.
-  const uniformHeights = expandedIds.size === 0;
-
-  // Total content height
-  const totalHeight = uniformHeights
-    ? entries.length * ROW_HEIGHT
-    : getOffsetForIndex(entries.length);
-
-  // Auto-scroll to bottom when new entries arrive
   useEffect(() => {
-    if (autoScroll && containerRef.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [entries.length, autoScroll]);
+    const container = containerRef.current;
+    if (!container) return;
+    const observer = new ResizeObserver(() => {
+      setViewportHeight(container.clientHeight);
+      // A hidden list reports position 0 and gets its real one back when it is shown.
+      setScrollTop(container.scrollTop);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // Auto-scroll to bottom when new entries arrive, before the browser paints: a large
+  // batch moves the bottom past the rows drawn for the old position.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!autoScroll || !container) return;
+    container.scrollTop = container.scrollHeight;
+    // The scroll event for this move must not look like the user scrolling up.
+    lastScrollTop.current = container.scrollTop;
+    setScrollTop(container.scrollTop);
+  }, [entries.length, autoScroll, viewportHeight]);
 
   const handleScrollToBottom = useCallback(() => {
     const container = containerRef.current;
@@ -81,11 +76,12 @@ export function LogVirtualList({
     if (!container) return;
 
     const { scrollTop, scrollHeight, clientHeight } = container;
+    setScrollTop(scrollTop);
     const isAtBottom = scrollHeight - scrollTop - clientHeight < ROW_HEIGHT;
 
     // Detect scroll direction
-    if (scrollTop < lastScrollTop.current) {
-      // Scrolling up — disable auto-scroll
+    if (scrollTop < lastScrollTop.current && !isAtBottom) {
+      // Scrolling up — disable auto-scroll. A list that got shorter stays at the bottom.
       if (autoScroll) {
         isUserScrolling.current = true;
         onAutoScrollChange(false);
@@ -99,50 +95,7 @@ export function LogVirtualList({
     lastScrollTop.current = scrollTop;
   }, [autoScroll, onAutoScrollChange]);
 
-  // Calculate visible range
-  const container = containerRef.current;
-  const scrollTop = container?.scrollTop ?? 0;
-  const viewportHeight = container?.clientHeight ?? 600;
-
-  let startIndex: number;
-  let endIndex: number;
-  if (uniformHeights) {
-    startIndex = Math.min(entries.length, Math.floor(scrollTop / ROW_HEIGHT));
-    endIndex = Math.min(entries.length, startIndex + Math.ceil(viewportHeight / ROW_HEIGHT) + 1);
-  } else {
-    // Find start index by scanning offsets
-    startIndex = 0;
-    let accumulatedHeight = 0;
-    for (let i = 0; i < entries.length; i++) {
-      const h = getRowHeight(i);
-      if (accumulatedHeight + h > scrollTop) {
-        startIndex = i;
-        break;
-      }
-      accumulatedHeight += h;
-      if (i === entries.length - 1) {
-        startIndex = entries.length;
-      }
-    }
-
-    // Find end index
-    endIndex = startIndex;
-    let visibleHeight = 0;
-    for (let i = startIndex; i < entries.length; i++) {
-      visibleHeight += getRowHeight(i);
-      endIndex = i + 1;
-      if (visibleHeight >= viewportHeight) break;
-    }
-  }
-
-  // Apply overscan
-  const overscanStart = Math.max(0, startIndex - OVERSCAN);
-  const overscanEnd = Math.min(entries.length, endIndex + OVERSCAN);
-
-  // Calculate offset for the first rendered row
-  const offsetTop = uniformHeights
-    ? overscanStart * ROW_HEIGHT
-    : getOffsetForIndex(overscanStart);
+  const range = visibleRange(entries.length, getRowHeight, scrollTop, viewportHeight);
 
   return (
     <div className="log-virtual-list__wrap">
@@ -151,12 +104,12 @@ export function LogVirtualList({
         className="log-virtual-list"
         onScroll={handleScroll}
       >
-        <div className="log-virtual-list__spacer" style={{ height: totalHeight }}>
+        <div className="log-virtual-list__spacer" style={{ height: range.totalHeight }}>
           <div
             className="log-virtual-list__viewport"
-            style={{ transform: `translateY(${offsetTop}px)` }}
+            style={{ transform: `translateY(${range.offsetTop}px)` }}
           >
-            {entries.slice(overscanStart, overscanEnd).map((entry) => (
+            {entries.slice(range.start, range.end).map((entry) => (
               <LogEntryRow
                 key={entry.id}
                 entry={entry}
