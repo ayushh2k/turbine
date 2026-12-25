@@ -820,8 +820,7 @@ function App() {
       });
     }
 
-    // Theme selection — live preview on arrow keys, revert on Escape
-    const currentThemeId = useSettingsStore.getState().settings.theme;
+    // Theme selection — live preview on arrow keys
     for (const theme of getAllThemes()) {
       actions.push({
         id: `theme-${theme.id}`,
@@ -833,7 +832,6 @@ function App() {
           useSettingsStore.getState().saveSettings({ theme: theme.id });
         },
         preview: () => applyTheme(theme.id),
-        revertPreview: () => applyTheme(currentThemeId),
       });
     }
 

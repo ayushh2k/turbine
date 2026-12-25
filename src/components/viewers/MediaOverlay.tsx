@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import './MediaOverlay.css';
 
 // Supported video extensions
@@ -19,8 +19,7 @@ export interface MediaItem {
  * Returns a MediaItem if a video or unsupported media format is detected.
  */
 export function detectMediaUrl(line: string): MediaItem | null {
-  // Match file:// or http(s):// URLs
-  const urlMatch = line.match(/((?:https?|file):\/\/\S+)/i);
+  const urlMatch = line.match(/(https?:\/\/\S+)/i);
   if (!urlMatch) return null;
 
   const url = urlMatch[1];
@@ -68,7 +67,7 @@ export function MediaOverlay({ items, onDismiss }: MediaOverlayProps) {
     <div className="media-overlay">
       {items.map((item) =>
         item.type === 'video' ? (
-          <VideoPlayer key={item.id} item={item} onDismiss={() => onDismiss(item.id)} />
+          <VideoLink key={item.id} item={item} onDismiss={() => onDismiss(item.id)} />
         ) : (
           <UnsupportedPlaceholder key={item.id} item={item} onDismiss={() => onDismiss(item.id)} />
         ),
@@ -77,33 +76,26 @@ export function MediaOverlay({ items, onDismiss }: MediaOverlayProps) {
   );
 }
 
-function VideoPlayer({ item, onDismiss }: { item: MediaItem; onDismiss: () => void }) {
-  const [error, setError] = useState(false);
-
-  if (error) {
-    return (
-      <UnsupportedPlaceholder
-        item={{ ...item, type: 'unsupported' }}
-        onDismiss={onDismiss}
-      />
-    );
-  }
-
+/** A link instead of a player, so that terminal output cannot start a download by itself. */
+function VideoLink({ item, onDismiss }: { item: MediaItem; onDismiss: () => void }) {
+  const fileName = item.url.split('/').pop();
   return (
     <div className="media-overlay__video">
       <button className="media-overlay__dismiss" onClick={onDismiss} title="Dismiss">
         &times;
       </button>
-      <video
-        src={item.url}
-        controls
-        preload="metadata"
-        onError={() => setError(true)}
-        className="media-overlay__video-element"
-      />
-      <div className="media-overlay__label">
-        {item.formatName}{item.fileSize ? ` \u2014 ${item.fileSize}` : ''}
-      </div>
+      <a
+        className="media-overlay__label"
+        style={{ display: 'block', padding: '8px 34px 8px 8px', overflowWrap: 'anywhere' }}
+        href={item.url}
+        title={item.url}
+        onClick={(event) => {
+          event.preventDefault();
+          openUrl(item.url).catch(() => {});
+        }}
+      >
+        Open {fileName}{item.fileSize ? ` (${item.fileSize})` : ''}
+      </a>
     </div>
   );
 }

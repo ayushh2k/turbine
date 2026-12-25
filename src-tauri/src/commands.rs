@@ -522,21 +522,10 @@ pub fn delete_agent_preset(db: State<'_, DbState>, preset_id: String) -> Result<
     swarm_engine::delete_preset(&conn, &preset_id)
 }
 
-#[tauri::command]
-pub fn get_git_diff(path: String) -> Result<String, String> {
-    use std::process::Command;
-    let output = Command::new("git")
-        .current_dir(&path)
-        .arg("diff")
-        .output()
-        .map_err(|e| format!("Failed to execute git diff: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Git error: {}", stderr));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+/// Everything not committed in the repository around `path`, as one diff.
+#[tauri::command(async)]
+pub fn get_git_diff(path: String) -> Result<crate::types::GitDiff, String> {
+    crate::file_ops::workspace_diff(std::path::Path::new(&path))
 }
 
 #[tauri::command]

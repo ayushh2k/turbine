@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useSettingsStore } from '../../state/settingsStore';
 import { keybindingManager, DEFAULT_BINDINGS } from '../../state/keybindingManager';
 import {
@@ -8,9 +8,14 @@ import {
   persistCustomTheme,
 } from '../../themes/themeEngine';
 import type { Action } from '../../state/keybindingManager';
+import { recordKeys } from './keyRecorder';
+import { readNumberInput } from './numberInput';
 import './SettingsPanel.css';
 
 type Section = 'general' | 'terminal' | 'keybindings';
+
+const MAX_SCROLLBACK_LINES = 1_000_000;
+const MAX_LAUNCH_DELAY_MS = 3_600_000;
 
 const SECTIONS: { id: Section; label: string }[] = [
   { id: 'general', label: 'General' },
@@ -46,12 +51,27 @@ const ACTION_LABELS: Record<Action, string> = {
   showShortcuts: 'Keyboard Shortcuts',
 };
 
+const ACTIONS = Object.keys(DEFAULT_BINDINGS) as Action[];
+
 interface SettingsPanelProps {
   onClose: () => void;
 }
 
+interface SectionProps {
+  /** Show an error if the save fails. */
+  onSave: (saving: Promise<void>) => void;
+}
+
 export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [activeSection, setActiveSection] = useState<Section>('general');
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const handleSave = useCallback((saving: Promise<void>) => {
+    saving.then(
+      () => setSaveError(null),
+      (err) => setSaveError(`Settings were not saved (${err}). Try again.`),
+    );
+  }, []);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -107,9 +127,14 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           ))}
         </div>
         <div className="settings-panel__content" role="tabpanel" aria-label={`${activeSection} settings`}>
-          {activeSection === 'general' && <GeneralSection />}
-          {activeSection === 'terminal' && <TerminalSection />}
-          {activeSection === 'keybindings' && <KeybindingsSection />}
+          {saveError && (
+            <div className="settings-panel__helper settings-panel__helper--error" role="alert">
+              {saveError}
+            </div>
+          )}
+          {activeSection === 'general' && <GeneralSection onSave={handleSave} />}
+          {activeSection === 'terminal' && <TerminalSection onSave={handleSave} />}
+          {activeSection === 'keybindings' && <KeybindingsSection onSave={handleSave} />}
         </div>
       </div>
     </div>
@@ -118,7 +143,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
 
 /* ---------- General Section ---------- */
 
-function GeneralSection() {
+function GeneralSection({ onSave }: SectionProps) {
   const { settings, saveSettings } = useSettingsStore();
   const themes = getAllThemes();
 
@@ -131,18 +156,21 @@ function GeneralSection() {
   const handleShellBlur = useCallback(() => {
     const value = defaultShell.trim() || null;
     if (value !== settings.defaultShell) {
-      saveSettings({ defaultShell: value });
+      onSave(saveSettings({ defaultShell: value }));
     }
-  }, [defaultShell, settings.defaultShell, saveSettings]);
+  }, [defaultShell, settings.defaultShell, saveSettings, onSave]);
 
   const handleDelayBlur = useCallback(() => {
-    const parsed = parseInt(agentLaunchDelay, 10);
-    const value = Number.isNaN(parsed) || parsed < 0 ? settings.agentLaunchDelay : parsed;
+    const value = readNumberInput(agentLaunchDelay, {
+      min: 0,
+      max: MAX_LAUNCH_DELAY_MS,
+      fallback: settings.agentLaunchDelay,
+    });
     setAgentLaunchDelay(String(value));
     if (value !== settings.agentLaunchDelay) {
-      saveSettings({ agentLaunchDelay: value });
+      onSave(saveSettings({ agentLaunchDelay: value }));
     }
-  }, [agentLaunchDelay, settings.agentLaunchDelay, saveSettings]);
+  }, [agentLaunchDelay, settings.agentLaunchDelay, saveSettings, onSave]);
 
   const handleThemeImport = useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -182,7 +210,7 @@ function GeneralSection() {
                 type="button"
                 className={`settings-panel__theme-card ${isActive ? 'settings-panel__theme-card--active' : ''}`}
                 onClick={() => {
-                  saveSettings({ theme: t.id });
+                  onSave(saveSettings({ theme: t.id }));
                   applyTheme(t.id);
                 }}
               >
@@ -237,6 +265,7 @@ function GeneralSection() {
           className="settings-panel__input settings-panel__input--number"
           type="number"
           min={0}
+          max={MAX_LAUNCH_DELAY_MS}
           value={agentLaunchDelay}
           onChange={(e) => setAgentLaunchDelay(e.target.value)}
           onBlur={handleDelayBlur}
@@ -248,7 +277,7 @@ function GeneralSection() {
           <input
             type="checkbox"
             checked={settings.autoUpdateEnabled}
-            onChange={(e) => saveSettings({ autoUpdateEnabled: e.target.checked })}
+            onChange={(e) => onSave(saveSettings({ autoUpdateEnabled: e.target.checked }))}
             style={{ marginRight: 8 }}
           />
           Check for updates automatically
@@ -260,23 +289,23 @@ function GeneralSection() {
 
 /* ---------- Terminal Section ---------- */
 
-function TerminalSection() {
+function TerminalSection({ onSave }: SectionProps) {
   const { settings, saveSettings } = useSettingsStore();
   const [scrollback, setScrollback] = useState(
     String(settings.terminalScrollbackLines),
   );
 
   const handleBlur = useCallback(() => {
-    const parsed = parseInt(scrollback, 10);
-    const value =
-      Number.isNaN(parsed) || parsed < 1
-        ? settings.terminalScrollbackLines
-        : parsed;
+    const value = readNumberInput(scrollback, {
+      min: 1,
+      max: MAX_SCROLLBACK_LINES,
+      fallback: settings.terminalScrollbackLines,
+    });
     setScrollback(String(value));
     if (value !== settings.terminalScrollbackLines) {
-      saveSettings({ terminalScrollbackLines: value });
+      onSave(saveSettings({ terminalScrollbackLines: value }));
     }
-  }, [scrollback, settings.terminalScrollbackLines, saveSettings]);
+  }, [scrollback, settings.terminalScrollbackLines, saveSettings, onSave]);
 
   return (
     <>
@@ -288,6 +317,7 @@ function TerminalSection() {
           className="settings-panel__input settings-panel__input--number"
           type="number"
           min={1}
+          max={MAX_SCROLLBACK_LINES}
           value={scrollback}
           onChange={(e) => setScrollback(e.target.value)}
           onBlur={handleBlur}
@@ -299,57 +329,59 @@ function TerminalSection() {
 
 /* ---------- Keybindings Section ---------- */
 
-function KeybindingsSection() {
+function KeybindingsSection({ onSave }: SectionProps) {
+  // Subscribed so the shortcuts below follow the saved settings.
   const { saveSettings } = useSettingsStore();
-  const [bindings, setBindings] = useState(() => keybindingManager.getBindings());
+  const bindings = keybindingManager.getBindings();
   const [recordingAction, setRecordingAction] = useState<Action | null>(null);
-  const recordingRef = useRef<Action | null>(null);
-
-  // Keep ref in sync for the keydown handler closure
-  recordingRef.current = recordingAction;
+  const [recordingError, setRecordingError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!recordingAction) return;
 
     const handler = (e: KeyboardEvent) => {
-      // Ignore bare modifier presses
-      if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+      const current = keybindingManager.getBindings();
+      const result = recordKeys(
+        e,
+        recordingAction,
+        new Map(ACTIONS.map((action) => [action, current[action]])),
+      );
+      if (result.kind === 'ignored') return;
 
       e.preventDefault();
       e.stopPropagation();
 
-      const parts: string[] = [];
-      if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
-      if (e.shiftKey) parts.push('Shift');
-      if (e.altKey) parts.push('Alt');
-
-      let key = e.key;
-      if (key === ' ') key = 'Space';
-      if (key.length === 1) key = key.toUpperCase();
-
-      parts.push(key);
-      const combo = parts.join('+');
-
-      const action = recordingRef.current;
-      if (action) {
-        keybindingManager.rebind(action, combo).then(() => {
-          setBindings(keybindingManager.getBindings());
-        });
+      switch (result.kind) {
+        case 'needsModifier':
+          setRecordingError('Press Ctrl, Cmd or Alt with another key, or a function key.');
+          return;
+        case 'conflict':
+          setRecordingError(
+            `${result.combo} is already used by ${ACTION_LABELS[result.usedBy]}. Press other keys, or Esc to cancel.`,
+          );
+          return;
+        case 'recorded':
+          onSave(keybindingManager.rebind(recordingAction, result.combo));
+          break;
+        case 'cancelled':
+          break;
       }
       setRecordingAction(null);
     };
 
-    document.addEventListener('keydown', handler, true);
-    return () => document.removeEventListener('keydown', handler, true);
-  }, [recordingAction]);
+    // On window, so Escape gets here before the panel's own listener on document.
+    keybindingManager.setSuspended(true);
+    window.addEventListener('keydown', handler, true);
+    return () => {
+      keybindingManager.setSuspended(false);
+      window.removeEventListener('keydown', handler, true);
+      setRecordingError(null);
+    };
+  }, [recordingAction, onSave]);
 
   const handleReset = useCallback(() => {
-    saveSettings({ customKeybindings: {} }).then(() => {
-      setBindings(keybindingManager.getBindings());
-    });
-  }, [saveSettings]);
-
-  const actions = Object.keys(DEFAULT_BINDINGS) as Action[];
+    onSave(saveSettings({ customKeybindings: {} }));
+  }, [saveSettings, onSave]);
 
   return (
     <>
@@ -363,14 +395,21 @@ function KeybindingsSection() {
           </tr>
         </thead>
         <tbody>
-          {actions.map((action) => (
+          {ACTIONS.map((action) => (
             <tr key={action}>
               <td>{ACTION_LABELS[action]}</td>
               <td>
                 {recordingAction === action ? (
-                  <span className="settings-panel__keybinding-recording">
-                    Press keys...
-                  </span>
+                  <>
+                    <span className="settings-panel__keybinding-recording">
+                      Press keys...
+                    </span>
+                    {recordingError && (
+                      <div className="settings-panel__helper settings-panel__helper--error" role="alert">
+                        {recordingError}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <span
                     className="settings-panel__keybinding-shortcut"

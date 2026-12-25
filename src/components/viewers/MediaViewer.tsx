@@ -36,6 +36,7 @@ function formatBytes(bytes: number): string {
 export function MediaViewer({ filePath, onFocus }: MediaViewerProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [readError, setReadError] = useState<string | null>(null);
   const [fileSize, setFileSize] = useState<number | null>(null);
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
   const blobUrlRef = useRef<string | null>(null);
@@ -47,7 +48,9 @@ export function MediaViewer({ filePath, onFocus }: MediaViewerProps) {
   const formatLabel = useMemo(() => getMediaFormatLabel(filePath), [filePath]);
 
   useEffect(() => {
+    let cancelled = false;
     setLoadError(false);
+    setReadError(null);
     setBlobUrl(null);
     setDimensions(null);
     setFileSize(null);
@@ -59,24 +62,28 @@ export function MediaViewer({ filePath, onFocus }: MediaViewerProps) {
 
     if (mediaKind === 'unsupported') return;
 
-    invoke<number[]>('read_binary_file', { path: filePath })
+    invoke<ArrayBuffer>('read_binary_file', { path: filePath })
       .then((bytes) => {
-        setFileSize(bytes.length);
+        if (cancelled) return;
+        setFileSize(bytes.byteLength);
         // SVGs sometimes fail to render via blob URL in WKWebView (no intrinsic
         // dimensions, blob loader quirks). Inline as a UTF-8 data URL instead.
         if (isSvg) {
-          const text = new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+          const text = new TextDecoder('utf-8').decode(bytes);
           setBlobUrl(`data:image/svg+xml;utf8,${encodeURIComponent(text)}`);
           return;
         }
-        const blob = new Blob([new Uint8Array(bytes)], { type: getMimeType(filePath) });
+        const blob = new Blob([bytes], { type: getMimeType(filePath) });
         const url = URL.createObjectURL(blob);
         blobUrlRef.current = url;
         setBlobUrl(url);
       })
-      .catch(() => setLoadError(true));
+      .catch((error) => {
+        if (!cancelled) setReadError(String(error));
+      });
 
     return () => {
+      cancelled = true;
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
         blobUrlRef.current = null;
@@ -84,7 +91,7 @@ export function MediaViewer({ filePath, onFocus }: MediaViewerProps) {
     };
   }, [filePath, mediaKind]);
 
-  const effectiveKind = loadError ? 'unsupported' : mediaKind;
+  const effectiveKind = loadError || readError ? 'unsupported' : mediaKind;
 
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
@@ -120,10 +127,10 @@ export function MediaViewer({ filePath, onFocus }: MediaViewerProps) {
         {effectiveKind === 'unsupported' && (
           <div className="media-viewer__placeholder">
             <div className="media-viewer__placeholder-title">
-              {formatLabel} preview not supported
+              {readError ? `Cannot open ${fileName}` : `${formatLabel} preview not supported`}
             </div>
             <div className="media-viewer__placeholder-copy">
-              No built-in preview for this format.
+              {readError ?? 'No built-in preview for this format.'}
             </div>
           </div>
         )}

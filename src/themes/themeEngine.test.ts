@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { getAllThemes, getTheme, registerCustomTheme, loadCustomThemeJson, getXtermTheme } from './themeEngine';
+import { getAllThemes, getTheme, registerCustomTheme, loadCustomThemeJson, getXtermTheme, applyTheme } from './themeEngine';
 import type { ThemeDef } from '../types';
 
 describe('themeEngine', () => {
@@ -89,6 +90,42 @@ describe('themeEngine', () => {
 
     it('throws on missing required fields', () => {
       expect(() => loadCustomThemeJson(JSON.stringify({ id: 'x' }))).toThrow('missing required');
+    });
+
+    it('does not register a theme without the terminal and codeViewer groups', () => {
+      const load = (colors: unknown) => () =>
+        loadCustomThemeJson(JSON.stringify({ id: 'no-groups', name: 'X', colors }));
+      expect(load({})).toThrow('terminal');
+      expect(load({ background: '#000', terminal: {} })).toThrow('codeViewer');
+      expect(load({ terminal: 'red', codeViewer: {} })).toThrow('terminal');
+      expect(getTheme('no-groups')).toBeUndefined();
+    });
+
+    it('fills missing and invalid colours from the default theme', () => {
+      const defaults = getTheme('subnautica')!.colors;
+      const theme = loadCustomThemeJson(
+        JSON.stringify({
+          id: 'partial',
+          name: 'Partial',
+          colors: { background: '#010203', accent: 7, terminal: { red: '#f00' }, codeViewer: {} },
+        }),
+      );
+      expect(theme.colors).toEqual({
+        ...defaults,
+        background: '#010203',
+        terminal: { ...defaults.terminal, red: '#f00' },
+      });
+    });
+  });
+
+  describe('applyTheme', () => {
+    const background = () => document.documentElement.style.getPropertyValue('--color-bg');
+
+    it('falls back to the default theme when the saved one is missing', () => {
+      applyTheme('monochrome');
+      expect(background()).toBe('#111111');
+      expect(applyTheme('nonexistent')).toBe(false);
+      expect(background()).toBe('#0b1929');
     });
   });
 

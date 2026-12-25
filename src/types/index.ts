@@ -66,8 +66,14 @@ export interface UpdateInfo {
 export interface FileContent {
   content: string;
   totalSize: number;
-  offset: number;
+  nextOffset: number; // in raw bytes, not characters
   isComplete: boolean;
+  isText: boolean; // false: `content` is a lossy copy for display only
+}
+
+export interface GitDiff {
+  diff: string;
+  truncated: boolean;
 }
 
 export interface FileTreeEntry {
