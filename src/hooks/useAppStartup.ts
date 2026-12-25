@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { useNotificationStore } from '../state/notificationStore';
 import { useWorkspaceStore } from '../state/workspaceStore';
 import { useSettingsStore } from '../state/settingsStore';
 import { applyTheme, loadPersistedThemes } from '../themes/themeEngine';
@@ -15,7 +16,12 @@ export function useAppStartup(createWorkspace: (name?: string) => unknown) {
     async function init() {
       await loadSettings();
       await loadPersistedThemes().catch(() => {});
-      await restoreAll();
+      await restoreAll().catch((error) => {
+        console.error('Failed to restore workspaces', error);
+        useNotificationStore
+          .getState()
+          .addNotification('Workspaces not restored', 'Restart Turbine to try again.', 'error');
+      });
 
       if (cancelled) {
         return;
@@ -54,7 +60,10 @@ export function useAppStartup(createWorkspace: (name?: string) => unknown) {
       }
     }
 
-    init();
+    init().catch((error) => {
+      console.error('Startup failed', error);
+      if (!cancelled) setLoading(false);
+    });
 
     return () => {
       cancelled = true;

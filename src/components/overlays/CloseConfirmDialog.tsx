@@ -17,7 +17,11 @@ export function CloseConfirmDialog({
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    const previous = document.activeElement;
     cancelRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
   }, []);
 
   useEffect(() => {

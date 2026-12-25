@@ -1,19 +1,59 @@
-use rusqlite::{Connection, Result as SqliteResult};
-use std::path::Path;
+use rusqlite::{Connection, ErrorCode, Result as SqliteResult};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 /// Result of database initialization.
 pub struct DbInitResult {
     pub connection: Connection,
-    /// True if the database was recreated due to corruption or missing file.
+    /// True if an unusable database was set aside and replaced with an empty one.
     pub was_recreated: bool,
+    /// Keep this for as long as the app runs.
+    pub instance_lock: InstanceLock,
+}
+
+/// Shows other Turbine processes with the same data that this one is running. The system
+/// releases it when the process ends, however it ends.
+pub struct InstanceLock(#[allow(dead_code)] Option<Mutex<Connection>>);
+
+/// Returns None when another process holds the lock. SQLite does the locking on an empty
+/// file next to the database, because that works the same on every platform.
+fn take_instance_lock(db_path: &Path) -> Option<Connection> {
+    if db_path == Path::new(":memory:") {
+        return None;
+    }
+    let lock = Connection::open(db_path.with_extension("lock")).ok()?;
+    lock.busy_timeout(Duration::ZERO).ok()?;
+    lock.execute_batch("BEGIN EXCLUSIVE").ok()?;
+    Some(lock)
 }
 
 /// Creates all required tables in the database.
 fn create_tables(conn: &Connection) -> SqliteResult<()> {
+    let is_new = !table_exists(conn, "agent_presets")?;
+    create_core_tables(conn)?;
+    if is_new {
+        // Only once, so presets the user deletes stay deleted.
+        conn.execute_batch(
+            "
+            INSERT INTO agent_presets (id, name, role, cli_command_template) VALUES
+            ('default_claude', 'Claude Code', 'Builder', 'claude -p \"{{task.title}}. {{task.description}}\"'),
+            ('default_gemini', 'Gemini CLI', 'Builder', 'gemini -p \"{{task.title}}. {{task.description}}\"'),
+            ('default_codex', 'Codex', 'Builder', 'codex \"{{task.title}}. {{task.description}}\"');
+            ",
+        )?;
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, name: &str) -> SqliteResult<bool> {
+    conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .exists([name])
+}
+
+fn create_core_tables(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(
         "
-        PRAGMA foreign_keys = ON;
-
         CREATE TABLE IF NOT EXISTS workspaces (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -76,11 +116,6 @@ fn create_tables(conn: &Connection) -> SqliteResult<()> {
             role TEXT NOT NULL,
             cli_command_template TEXT NOT NULL
         );
-
-        INSERT OR IGNORE INTO agent_presets (id, name, role, cli_command_template) VALUES
-        ('default_claude', 'Claude Code', 'Builder', 'claude -p \"{{task.title}}. {{task.description}}\"'),
-        ('default_gemini', 'Gemini CLI', 'Builder', 'gemini -p \"{{task.title}}. {{task.description}}\"'),
-        ('default_codex', 'Codex', 'Builder', 'codex \"{{task.title}}. {{task.description}}\"');
 
         CREATE TABLE IF NOT EXISTS swarm_runs (
             id TEXT PRIMARY KEY,
@@ -188,6 +223,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     if task_id_notnull {
         conn.execute_batch(
             "
+            DROP TABLE IF EXISTS swarm_runs_new;
             CREATE TABLE swarm_runs_new (
                 id TEXT PRIMARY KEY,
                 task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
@@ -214,6 +250,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     if table_sql.contains("CHECK") {
         conn.execute_batch(
             "
+            DROP TABLE IF EXISTS tasks_new;
             CREATE TABLE tasks_new (
                 id TEXT PRIMARY KEY,
                 project_path TEXT NOT NULL,
@@ -228,7 +265,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
             DROP TABLE tasks;
             ALTER TABLE tasks_new RENAME TO tasks;
             CREATE INDEX IF NOT EXISTS idx_tasks_project_path ON tasks(project_path);
-            "
+            ",
         )?;
     }
 
@@ -241,6 +278,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     if presets_sql.contains("CHECK") {
         conn.execute_batch(
             "
+            DROP TABLE IF EXISTS agent_presets_new;
             CREATE TABLE agent_presets_new (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -250,7 +288,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
             INSERT INTO agent_presets_new SELECT * FROM agent_presets;
             DROP TABLE agent_presets;
             ALTER TABLE agent_presets_new RENAME TO agent_presets;
-            "
+            ",
         )?;
     }
 
@@ -266,6 +304,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     if needs_prompt || needs_check_removal {
         conn.execute_batch(
             "
+            DROP TABLE IF EXISTS swarm_runs_v2;
             CREATE TABLE swarm_runs_v2 (
                 id TEXT PRIMARY KEY,
                 task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
@@ -307,7 +346,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
                 started_at TEXT,
                 completed_at TEXT
             );
-            "
+            ",
         )?;
     }
 
@@ -331,7 +370,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
                 status TEXT NOT NULL DEFAULT 'pending',
                 agent_id TEXT REFERENCES swarm_agents(id) ON DELETE SET NULL
             );
-            "
+            ",
         )?;
     }
 
@@ -348,7 +387,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
             ALTER TABLE panes ADD COLUMN label TEXT;
             ALTER TABLE panes ADD COLUMN title TEXT;
             ALTER TABLE panes ADD COLUMN task_id TEXT;
-            "
+            ",
         )?;
     }
 
@@ -364,6 +403,7 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     if panes_sql.contains("CHECK") {
         conn.execute_batch(
             "
+            DROP TABLE IF EXISTS panes_new;
             CREATE TABLE panes_new (
                 id TEXT PRIMARY KEY,
                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -389,46 +429,121 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
+/// Creates missing tables and applies migrations, all or nothing.
+fn prepare(conn: &mut Connection, only_instance: bool) -> SqliteResult<()> {
+    // Migrations rebuild tables. With foreign keys on, dropping the old copy would
+    // delete or unlink every row in other tables that refers to it. The pragma has
+    // no effect inside a transaction, so it brackets this one.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = conn.transaction()?;
+    create_tables(&tx)?;
+    create_log_dashboard_tables(&tx)?;
+    run_migrations(&tx)?;
+    if only_instance {
+        fail_interrupted_runs(&tx)?;
+    }
+    tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)
+}
+
+/// Agents end with the app, so a run still marked active at startup was cut off. A paused
+/// run that waited between two steps lost nothing and can still be resumed.
+fn fail_interrupted_runs(conn: &Connection) -> SqliteResult<()> {
+    conn.execute_batch(
+        "
+        CREATE TEMP TABLE cut_runs AS SELECT id FROM swarm_runs
+            WHERE status NOT IN ('Completed', 'Failed', 'Paused')
+               OR id IN (SELECT swarm_run_id FROM swarm_agents WHERE status IN ('pending', 'running'));
+        UPDATE swarm_agents SET status = 'cancelled', completed_at = datetime('now')
+            WHERE status IN ('pending', 'running');
+        UPDATE workflow_steps SET status = CASE status WHEN 'running' THEN 'failed' ELSE 'skipped' END
+            WHERE status IN ('pending', 'running') AND swarm_run_id IN (SELECT id FROM cut_runs);
+        UPDATE swarm_runs SET status = 'Failed', current_role = NULL, updated_at = datetime('now')
+            WHERE id IN (SELECT id FROM cut_runs);
+        DROP TABLE cut_runs;
+        ",
+    )
+}
+
+fn open(db_path: &Path, only_instance: bool) -> SqliteResult<Connection> {
+    let mut conn = Connection::open(db_path)?;
+    prepare(&mut conn, only_instance)?;
+    Ok(conn)
+}
+
+/// The file may be fine and only out of reach right now: another instance is using
+/// it, the disk is full, or it cannot be written.
+fn is_environment_problem(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::DiskFull
+                | ErrorCode::ReadOnly
+                | ErrorCode::PermissionDenied
+                | ErrorCode::CannotOpen
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+        )
+    )
+}
+
 /// Opens or creates the SQLite database at the given path.
 ///
-/// If the database is corrupt or tables cannot be created, the file is deleted
-/// and a fresh database is created. The `was_recreated` flag in the result
-/// indicates whether this recovery path was taken.
+/// A database that cannot be used is renamed to `<name>.broken-<n>` and replaced with
+/// an empty one, so the app starts and the old data can still be recovered. Problems
+/// with the environment are returned as errors and leave the file alone.
 pub fn init_db(db_path: &Path) -> Result<DbInitResult, String> {
-    // First attempt: open existing or create new
-    match Connection::open(db_path) {
-        Ok(conn) => match create_tables(&conn)
-            .and_then(|()| create_log_dashboard_tables(&conn))
-            .and_then(|()| run_migrations(&conn))
-        {
-            Ok(()) => Ok(DbInitResult {
-                connection: conn,
-                was_recreated: false,
-            }),
-            Err(_) => recreate_db(db_path),
-        },
-        Err(_) => recreate_db(db_path),
+    let lock = take_instance_lock(db_path);
+    let only_instance = lock.is_some();
+    let instance_lock = InstanceLock(lock.map(Mutex::new));
+
+    match open(db_path, only_instance) {
+        Ok(connection) => Ok(DbInitResult {
+            connection,
+            was_recreated: false,
+            instance_lock,
+        }),
+        Err(e) if is_environment_problem(&e) => Err(format!("Failed to open database: {e}")),
+        Err(e) => {
+            let backup = set_aside(db_path)
+                .map_err(|io| format!("Database is unusable ({e}) and cannot be moved: {io}"))?;
+            eprintln!("Database is unusable ({e}), moved to {}", backup.display());
+            let connection = open(db_path, only_instance)
+                .map_err(|e| format!("Failed to create fresh database: {e}"))?;
+            Ok(DbInitResult {
+                connection,
+                was_recreated: true,
+                instance_lock,
+            })
+        }
     }
 }
 
-/// Deletes the existing database file and creates a fresh one.
-fn recreate_db(db_path: &Path) -> Result<DbInitResult, String> {
-    // Remove the corrupt/broken file if it exists
-    if db_path.exists() {
-        std::fs::remove_file(db_path).map_err(|e| format!("Failed to remove corrupt DB: {e}"))?;
+/// Renames the database, with its journal files, to the first free backup name.
+fn set_aside(db_path: &Path) -> std::io::Result<PathBuf> {
+    let with_suffix = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let mut attempt = 1;
+    let backup = loop {
+        let candidate = with_suffix(db_path, &format!(".broken-{attempt}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        attempt += 1;
+    };
+    std::fs::rename(db_path, &backup)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let journal = with_suffix(db_path, suffix);
+        if journal.exists() {
+            std::fs::rename(&journal, with_suffix(&backup, suffix))?;
+        }
     }
-
-    let conn =
-        Connection::open(db_path).map_err(|e| format!("Failed to create fresh DB: {e}"))?;
-    create_tables(&conn).map_err(|e| format!("Failed to create tables in fresh DB: {e}"))?;
-    create_log_dashboard_tables(&conn)
-        .map_err(|e| format!("Failed to create log dashboard tables in fresh DB: {e}"))?;
-    run_migrations(&conn).map_err(|e| format!("Failed to run migrations in fresh DB: {e}"))?;
-
-    Ok(DbInitResult {
-        connection: conn,
-        was_recreated: true,
-    })
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -509,15 +624,322 @@ mod tests {
         assert!(!r2.was_recreated);
     }
 
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn workspace(id: &str, pane_ids: &[&str]) -> WorkspaceConfig {
+        WorkspaceConfig {
+            id: id.into(),
+            name: id.into(),
+            tab_color: None,
+            tab_order: 0,
+            layout_json: "{}".into(),
+            is_active: false,
+            board_columns_json: None,
+            panes: pane_ids
+                .iter()
+                .map(|pane_id| PaneConfig {
+                    id: (*pane_id).into(),
+                    workspace_id: id.into(),
+                    pane_type: "terminal".into(),
+                    working_directory: Some("/tmp".into()),
+                    startup_command: None,
+                    auto_launch: false,
+                    env_vars: Default::default(),
+                    label: None,
+                    title: None,
+                    task_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn pane_ids(conn: &Connection, workspace_id: &str) -> Vec<String> {
+        read_workspaces(conn)
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.id == workspace_id)
+            .flat_map(|w| w.panes.into_iter().map(|p| p.id))
+            .collect()
+    }
+
+    /// The schema from before v0.1.0: CHECK constraints and a required swarm_runs.task_id.
+    const FIRST_SCHEMA: &str = "
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE workspaces (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, tab_color TEXT,
+            tab_order INTEGER NOT NULL DEFAULT 0, layout_json TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE panes (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            pane_type TEXT NOT NULL CHECK(pane_type IN ('terminal', 'code_viewer')),
+            working_directory TEXT, startup_command TEXT,
+            auto_launch INTEGER NOT NULL DEFAULT 0, env_vars_json TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY, project_path TEXT NOT NULL, title TEXT NOT NULL,
+            description TEXT, status TEXT NOT NULL CHECK(status IN ('todo', 'done')),
+            linked_files_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE agent_presets (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('Builder', 'Reviewer')),
+            cli_command_template TEXT NOT NULL
+        );
+        CREATE TABLE swarm_runs (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            project_path TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('Running', 'Completed')),
+            current_role TEXT,
+            started_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE mailbox_messages (
+            id TEXT PRIMARY KEY,
+            swarm_run_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+            sender_role TEXT NOT NULL, content TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO workspaces (id, name, layout_json) VALUES ('w', 'Work', '{}');
+        INSERT INTO panes (id, workspace_id, pane_type) VALUES ('p', 'w', 'terminal');
+        INSERT INTO tasks (id, project_path, title, status) VALUES ('t', '/repo', 'Task', 'todo');
+        INSERT INTO agent_presets VALUES ('mine', 'Mine', 'Builder', 'echo');
+        INSERT INTO swarm_runs (id, task_id, project_path, status) VALUES ('r', 't', '/repo', 'Completed');
+        INSERT INTO mailbox_messages (id, swarm_run_id, sender_role, content) VALUES ('m', 'r', 'Builder', 'hi');
+    ";
+
+    #[test]
+    fn migrating_the_first_schema_keeps_every_row_and_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("old.db");
+        let old = Connection::open(&db_path).unwrap();
+        old.execute_batch(FIRST_SCHEMA).unwrap();
+        // Left behind by a version that crashed half way through a migration.
+        old.execute_batch("CREATE TABLE panes_new (id TEXT)")
+            .unwrap();
+        drop(old);
+
+        let result = init_db(&db_path).unwrap();
+
+        assert!(!result.was_recreated);
+        let conn = result.connection;
+        assert_eq!(count(&conn, "mailbox_messages"), 1);
+        let task_id: Option<String> = conn
+            .query_row("SELECT task_id FROM swarm_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_id.as_deref(), Some("t"));
+        assert_eq!(pane_ids(&conn, "w"), ["p"]);
+        let broken_links = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(!broken_links);
+        let enforced: bool = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(enforced);
+        conn.execute(
+            "UPDATE panes SET pane_type = 'log_dashboard' WHERE id = 'p'",
+            [],
+        )
+        .expect("old pane type constraint is gone");
+    }
+
+    #[test]
+    fn a_failed_migration_changes_nothing_and_the_data_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("turbine.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(FIRST_SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE panes DROP COLUMN env_vars_json")
+            .unwrap();
+        drop(conn);
+
+        let result = init_db(&db_path).unwrap();
+
+        assert!(result.was_recreated);
+        assert_eq!(count(&result.connection, "workspaces"), 0);
+        let backup = Connection::open(dir.path().join("turbine.db.broken-1")).unwrap();
+        assert_eq!(count(&backup, "workspaces"), 1);
+        assert_eq!(count(&backup, "mailbox_messages"), 1);
+        let sql: String = backup
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'tasks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("CHECK"),
+            "migrations before the failing one were kept"
+        );
+    }
+
+    #[test]
+    fn unusable_databases_never_overwrite_an_earlier_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("turbine.db");
+        for content in ["first broken file", "second broken file"] {
+            std::fs::write(&db_path, content).unwrap();
+            assert!(init_db(&db_path).unwrap().was_recreated);
+        }
+        let backup =
+            |n: u8| std::fs::read_to_string(dir.path().join(format!("turbine.db.broken-{n}")));
+        assert_eq!(backup(1).unwrap(), "first broken file");
+        assert_eq!(backup(2).unwrap(), "second broken file");
+    }
+
+    #[test]
+    fn a_locked_database_is_an_error_and_stays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("turbine.db");
+        let conn = init_db(&db_path).unwrap().connection;
+        conn.execute_batch("INSERT INTO settings VALUES ('theme', 'x'); BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        assert!(init_db(&db_path).is_err());
+
+        conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(count(&conn, "settings"), 1);
+        assert!(!dir.path().join("turbine.db.broken-1").exists());
+    }
+
+    #[test]
+    fn deleted_default_presets_stay_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_db(&db_path).unwrap().connection;
+        assert_eq!(count(&conn, "agent_presets"), 3);
+        conn.execute("DELETE FROM agent_presets WHERE id = 'default_gemini'", [])
+            .unwrap();
+        drop(conn);
+
+        let conn = init_db(&db_path).unwrap().connection;
+        assert_eq!(count(&conn, "agent_presets"), 2);
+    }
+
+    #[test]
+    fn runs_cut_off_by_closing_the_app_are_failed_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let conn = init_db(&db_path).unwrap().connection;
+        conn.execute_batch(
+            "
+            INSERT INTO swarm_runs (id, project_path, status) VALUES
+                ('cut', '/r', 'Running'), ('paused', '/r', 'Paused'), ('done', '/r', 'Completed');
+            INSERT INTO swarm_agents (id, swarm_run_id, pane_id, role, command, status) VALUES
+                ('a1', 'cut', 'p1', 'Builder', 'x', 'completed'), ('a2', 'cut', 'p2', 'Builder', 'x', 'running');
+            INSERT INTO workflow_steps (id, swarm_run_id, step_order, preset_id, status) VALUES
+                ('s1', 'cut', 0, 'default_claude', 'completed'),
+                ('s2', 'cut', 1, 'default_claude', 'running'),
+                ('s3', 'cut', 2, 'default_claude', 'pending'),
+                ('s4', 'paused', 0, 'default_claude', 'pending');
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = init_db(&db_path).unwrap().connection;
+        let statuses = |table: &str| -> Vec<String> {
+            conn.prepare(&format!("SELECT status FROM {table} ORDER BY id"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<SqliteResult<_>>()
+                .unwrap()
+        };
+        assert_eq!(statuses("swarm_runs"), ["Failed", "Completed", "Paused"]);
+        assert_eq!(statuses("swarm_agents"), ["completed", "cancelled"]);
+        assert_eq!(
+            statuses("workflow_steps"),
+            ["completed", "failed", "skipped", "pending"]
+        );
+    }
+
+    #[test]
+    fn a_second_instance_leaves_the_runs_of_the_first_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let first = init_db(&db_path).unwrap();
+        first
+            .connection
+            .execute_batch(
+                "INSERT INTO swarm_runs (id, project_path, status) VALUES ('r', '/r', 'Running')",
+            )
+            .unwrap();
+        let status = |conn: &Connection| -> String {
+            conn.query_row("SELECT status FROM swarm_runs", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let second = init_db(&db_path).unwrap();
+        assert_eq!(status(&second.connection), "Running");
+
+        drop((first, second));
+        assert_eq!(status(&init_db(&db_path).unwrap().connection), "Failed");
+    }
+
+    #[test]
+    fn a_pane_moved_to_another_workspace_can_be_saved_in_either_order() {
+        for new_workspace_first in [true, false] {
+            let mut conn = init_db(Path::new(":memory:")).unwrap().connection;
+            store_workspace(&mut conn, &workspace("old", &["a", "b"])).unwrap();
+
+            let mut saves = [workspace("new", &["b"]), workspace("old", &["a"])];
+            if !new_workspace_first {
+                saves.reverse();
+            }
+            for save in &saves {
+                store_workspace(&mut conn, save).unwrap();
+            }
+
+            assert_eq!(pane_ids(&conn, "old"), ["a"]);
+            assert_eq!(pane_ids(&conn, "new"), ["b"]);
+        }
+    }
+
+    #[test]
+    fn a_workspace_that_fails_to_save_keeps_its_previous_state() {
+        let mut conn = init_db(Path::new(":memory:")).unwrap().connection;
+        store_workspace(&mut conn, &workspace("w", &["a", "b"])).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON panes WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+        let mut changed = workspace("w", &["a", "bad"]);
+        changed.name = "renamed".into();
+        assert!(store_workspace(&mut conn, &changed).is_err());
+
+        assert_eq!(pane_ids(&conn, "w"), ["a", "b"]);
+        assert_eq!(read_workspaces(&conn).unwrap()[0].name, "w");
+    }
+
     // -----------------------------------------------------------------------
     // Property-based tests (proptest)
     // -----------------------------------------------------------------------
 
+    use crate::commands::{
+        read_settings, read_themes, read_workspaces, store_settings, store_theme, store_workspace,
+    };
     use crate::types::{AppSettings, CustomThemeRecord, PaneConfig, WorkspaceConfig};
     use proptest::prelude::*;
     use std::collections::HashMap;
 
-    /// Valid pane types accepted by the CHECK constraint.
     const PANE_TYPES: &[&str] = &[
         "home",
         "terminal",
@@ -526,6 +948,7 @@ mod tests {
         "task_board",
         "diff_viewer",
         "swarm_panel",
+        "log_dashboard",
     ];
 
     /// Helper: create a fresh in-memory database with all tables.
@@ -537,296 +960,6 @@ mod tests {
         // file handle we can leak the dir (tests are short-lived).
         std::mem::forget(dir);
         result.connection
-    }
-
-    /// Save a WorkspaceConfig directly via SQL (mirrors commands.rs logic).
-    fn save_workspace_sql(
-        conn: &rusqlite::Connection,
-        ws: &WorkspaceConfig,
-    ) -> Result<(), String> {
-        conn.execute(
-            "INSERT INTO workspaces (id, name, tab_color, tab_order, layout_json, is_active, board_columns_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                tab_color = excluded.tab_color,
-                tab_order = excluded.tab_order,
-                layout_json = excluded.layout_json,
-                is_active = excluded.is_active,
-                board_columns_json = excluded.board_columns_json,
-                updated_at = datetime('now')",
-            rusqlite::params![
-                ws.id,
-                ws.name,
-                ws.tab_color,
-                ws.tab_order,
-                ws.layout_json,
-                ws.is_active as i32,
-                ws.board_columns_json,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "DELETE FROM panes WHERE workspace_id = ?1",
-            rusqlite::params![ws.id],
-        )
-        .map_err(|e| e.to_string())?;
-
-        for pane in &ws.panes {
-            let env_json =
-                serde_json::to_string(&pane.env_vars).map_err(|e| e.to_string())?;
-            conn.execute(
-                "INSERT INTO panes (id, workspace_id, pane_type, working_directory, startup_command, auto_launch, env_vars_json, label, title, task_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                rusqlite::params![
-                    pane.id,
-                    pane.workspace_id,
-                    pane.pane_type,
-                    pane.working_directory,
-                    pane.startup_command,
-                    pane.auto_launch as i32,
-                    env_json,
-                    pane.label,
-                    pane.title,
-                    pane.task_id,
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        Ok(())
-    }
-
-    /// Load all workspaces directly via SQL (mirrors commands.rs logic).
-    fn load_workspaces_sql(
-        conn: &rusqlite::Connection,
-    ) -> Result<Vec<WorkspaceConfig>, String> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, tab_color, tab_order, layout_json, is_active, board_columns_json
-                 FROM workspaces ORDER BY tab_order",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i32>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i32>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut workspaces = Vec::new();
-        for row_result in rows {
-            let (id, name, tab_color, tab_order, layout_json, is_active, board_columns_json) =
-                row_result.map_err(|e| e.to_string())?;
-
-            let panes = load_panes_sql(conn, &id)?;
-
-            workspaces.push(WorkspaceConfig {
-                id,
-                name,
-                tab_color,
-                tab_order,
-                layout_json,
-                is_active: is_active != 0,
-                board_columns_json,
-                panes,
-            });
-        }
-
-        Ok(workspaces)
-    }
-
-    fn load_panes_sql(
-        conn: &rusqlite::Connection,
-        workspace_id: &str,
-    ) -> Result<Vec<PaneConfig>, String> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, workspace_id, pane_type, working_directory, startup_command, auto_launch, env_vars_json, label, title, task_id
-                 FROM panes WHERE workspace_id = ?1",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(rusqlite::params![workspace_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i32>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut panes = Vec::new();
-        for pane_result in rows {
-            let (id, ws_id, pane_type, working_directory, startup_command, auto_launch, env_vars_json, label, title, task_id) =
-                pane_result.map_err(|e| e.to_string())?;
-
-            let env_vars: HashMap<String, String> = env_vars_json
-                .as_deref()
-                .map(|json| serde_json::from_str(json).unwrap_or_default())
-                .unwrap_or_default();
-
-            panes.push(PaneConfig {
-                id,
-                workspace_id: ws_id,
-                pane_type,
-                working_directory,
-                startup_command,
-                auto_launch: auto_launch != 0,
-                env_vars,
-                label,
-                title,
-                task_id,
-            });
-        }
-
-        Ok(panes)
-    }
-
-    /// Save settings directly via SQL (mirrors commands.rs logic).
-    fn save_settings_sql(
-        conn: &rusqlite::Connection,
-        settings: &AppSettings,
-    ) -> Result<(), String> {
-        let pairs: Vec<(&str, String)> = vec![
-            ("theme", settings.theme.clone()),
-            (
-                "default_shell",
-                settings.default_shell.clone().unwrap_or_default(),
-            ),
-            ("agent_launch_delay", settings.agent_launch_delay.to_string()),
-            (
-                "terminal_scrollback_lines",
-                settings.terminal_scrollback_lines.to_string(),
-            ),
-        ];
-
-        for (key, value) in pairs {
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![key, value],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        conn.execute("DELETE FROM keybindings", [])
-            .map_err(|e| e.to_string())?;
-
-        for (action, binding) in &settings.custom_keybindings {
-            conn.execute(
-                "INSERT INTO keybindings (action, binding) VALUES (?1, ?2)
-                 ON CONFLICT(action) DO UPDATE SET binding = excluded.binding",
-                rusqlite::params![action, binding],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        Ok(())
-    }
-
-    /// Load settings directly via SQL (mirrors commands.rs logic).
-    fn load_settings_sql(
-        conn: &rusqlite::Connection,
-    ) -> Result<AppSettings, String> {
-        let get = |key: &str| -> Result<Option<String>, String> {
-            let mut stmt = conn
-                .prepare("SELECT value FROM settings WHERE key = ?1")
-                .map_err(|e| e.to_string())?;
-            let result = stmt
-                .query_row(rusqlite::params![key], |row| row.get::<_, String>(0))
-                .ok();
-            Ok(result)
-        };
-
-        let theme = get("theme")?.unwrap_or_else(|| "subnautica".to_string());
-        let default_shell = get("default_shell")?.filter(|s| !s.is_empty());
-        let agent_launch_delay = get("agent_launch_delay")?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(500);
-        let terminal_scrollback_lines = get("terminal_scrollback_lines")?
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(10000);
-
-        let mut kb_stmt = conn
-            .prepare("SELECT action, binding FROM keybindings")
-            .map_err(|e| e.to_string())?;
-        let kb_rows = kb_stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut custom_keybindings = HashMap::new();
-        for row in kb_rows {
-            let (action, binding) = row.map_err(|e| e.to_string())?;
-            custom_keybindings.insert(action, binding);
-        }
-
-        Ok(AppSettings {
-            theme,
-            default_shell,
-            agent_launch_delay,
-            terminal_scrollback_lines,
-            custom_keybindings,
-            auto_update_enabled: true,
-        })
-    }
-
-    /// Save a custom theme directly via SQL.
-    fn save_theme_sql(
-        conn: &rusqlite::Connection,
-        theme: &CustomThemeRecord,
-    ) -> Result<(), String> {
-        conn.execute(
-            "INSERT INTO themes (id, name, theme_json, is_builtin) VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                theme_json = excluded.theme_json,
-                is_builtin = 0",
-            rusqlite::params![theme.id, theme.name, theme.theme_json],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// Load custom themes directly via SQL.
-    fn load_themes_sql(
-        conn: &rusqlite::Connection,
-    ) -> Result<Vec<CustomThemeRecord>, String> {
-        let mut stmt = conn
-            .prepare("SELECT id, name, theme_json FROM themes WHERE is_builtin = 0 ORDER BY name")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(CustomThemeRecord {
-                    id: row.get::<_, String>(0)?,
-                    name: row.get::<_, String>(1)?,
-                    theme_json: row.get::<_, String>(2)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        let mut themes = Vec::new();
-        for row in rows {
-            themes.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(themes)
     }
 
     // -- Proptest strategies ------------------------------------------------
@@ -854,30 +987,32 @@ mod tests {
     /// Strategy for a PaneConfig tied to a given workspace_id.
     fn arb_pane_config(workspace_id: String) -> impl Strategy<Value = PaneConfig> {
         (
-            arb_safe_string(),      // id
-            arb_pane_type(),        // pane_type
-            arb_opt_string(),       // working_directory
-            arb_opt_string(),       // startup_command
-            any::<bool>(),          // auto_launch
-            arb_env_vars(),         // env_vars
-            arb_opt_string(),       // label
-            arb_opt_string(),       // title
-            arb_opt_string(),       // task_id
+            arb_safe_string(), // id
+            arb_pane_type(),   // pane_type
+            arb_opt_string(),  // working_directory
+            arb_opt_string(),  // startup_command
+            any::<bool>(),     // auto_launch
+            arb_env_vars(),    // env_vars
+            arb_opt_string(),  // label
+            arb_opt_string(),  // title
+            arb_opt_string(),  // task_id
         )
-            .prop_map(move |(id, pane_type, wd, cmd, auto_launch, env_vars, label, title, task_id)| {
-                PaneConfig {
-                    id,
-                    workspace_id: workspace_id.clone(),
-                    pane_type,
-                    working_directory: wd,
-                    startup_command: cmd,
-                    auto_launch,
-                    env_vars,
-                    label,
-                    title,
-                    task_id,
-                }
-            })
+            .prop_map(
+                move |(id, pane_type, wd, cmd, auto_launch, env_vars, label, title, task_id)| {
+                    PaneConfig {
+                        id,
+                        workspace_id: workspace_id.clone(),
+                        pane_type,
+                        working_directory: wd,
+                        startup_command: cmd,
+                        auto_launch,
+                        env_vars,
+                        label,
+                        title,
+                        task_id,
+                    }
+                },
+            )
     }
 
     /// Strategy for a WorkspaceConfig with 0..8 panes.
@@ -885,16 +1020,25 @@ mod tests {
         arb_safe_string().prop_flat_map(|ws_id| {
             (
                 Just(ws_id.clone()),
-                arb_safe_string(),               // name
-                arb_opt_string(),                // tab_color
-                0..100i32,                       // tab_order
-                arb_safe_string(),               // layout_json (opaque JSON blob)
-                any::<bool>(),                   // is_active
-                arb_opt_string(),                // board_columns_json
+                arb_safe_string(), // name
+                arb_opt_string(),  // tab_color
+                0..100i32,         // tab_order
+                arb_safe_string(), // layout_json (opaque JSON blob)
+                any::<bool>(),     // is_active
+                arb_opt_string(),  // board_columns_json
                 prop::collection::vec(arb_pane_config(ws_id), 0..8),
             )
                 .prop_map(
-                    |(id, name, tab_color, tab_order, layout_json, is_active, board_columns_json, mut panes)| {
+                    |(
+                        id,
+                        name,
+                        tab_color,
+                        tab_order,
+                        layout_json,
+                        is_active,
+                        board_columns_json,
+                        mut panes,
+                    )| {
                         // Ensure pane IDs are unique (proptest may generate duplicates)
                         let mut seen = std::collections::HashSet::new();
                         for (i, pane) in panes.iter_mut().enumerate() {
@@ -920,21 +1064,23 @@ mod tests {
     /// Strategy for an AppSettings.
     fn arb_settings() -> impl Strategy<Value = AppSettings> {
         (
-            arb_safe_string(),                                                   // theme
-            arb_opt_string(),                                                    // default_shell
-            0..10000u64,                                                         // agent_launch_delay
-            1..100000u32,                                                        // terminal_scrollback_lines
+            arb_safe_string(),                                                      // theme
+            arb_opt_string(),                                                       // default_shell
+            0..10000u64,  // agent_launch_delay
+            1..100000u32, // terminal_scrollback_lines
             prop::collection::hash_map(arb_safe_string(), arb_safe_string(), 0..5), // custom_keybindings
-            any::<bool>(),                                                       // auto_update_enabled
+            any::<bool>(), // auto_update_enabled
         )
             .prop_map(
-                |(theme, default_shell, delay, scrollback, keybindings, _auto_update)| AppSettings {
-                    theme,
-                    default_shell,
-                    agent_launch_delay: delay,
-                    terminal_scrollback_lines: scrollback,
-                    custom_keybindings: keybindings,
-                    auto_update_enabled: true, // not persisted to settings table, default to true
+                |(theme, default_shell, delay, scrollback, keybindings, auto_update_enabled)| {
+                    AppSettings {
+                        theme,
+                        default_shell,
+                        agent_launch_delay: delay,
+                        terminal_scrollback_lines: scrollback,
+                        custom_keybindings: keybindings,
+                        auto_update_enabled,
+                    }
                 },
             )
     }
@@ -965,10 +1111,10 @@ mod tests {
         /// fields (including every pane and its env_vars) are identical.
         #[test]
         fn prop_workspace_roundtrip(ws in arb_workspace()) {
-            let conn = fresh_db();
-            save_workspace_sql(&conn, &ws).unwrap();
+            let mut conn = fresh_db();
+            store_workspace(&mut conn, &ws).unwrap();
 
-            let loaded = load_workspaces_sql(&conn).unwrap();
+            let loaded = read_workspaces(&conn).unwrap();
             prop_assert_eq!(loaded.len(), 1);
 
             let got = &loaded[0];
@@ -1003,9 +1149,9 @@ mod tests {
         #[test]
         fn prop_theme_roundtrip(theme in arb_theme()) {
             let conn = fresh_db();
-            save_theme_sql(&conn, &theme).unwrap();
+            store_theme(&conn, &theme).unwrap();
 
-            let loaded = load_themes_sql(&conn).unwrap();
+            let loaded = read_themes(&conn).unwrap();
             prop_assert_eq!(loaded.len(), 1);
 
             let got = &loaded[0];
@@ -1026,10 +1172,10 @@ mod tests {
         /// Note: empty default_shell is stored as "" which loads back as None.
         #[test]
         fn prop_settings_roundtrip(settings in arb_settings()) {
-            let conn = fresh_db();
-            save_settings_sql(&conn, &settings).unwrap();
+            let mut conn = fresh_db();
+            store_settings(&mut conn, settings.clone()).unwrap();
 
-            let got = load_settings_sql(&conn).unwrap();
+            let got = read_settings(&conn).unwrap();
 
             prop_assert_eq!(&got.theme, &settings.theme);
             // An empty default_shell saves as "" and loads as None (filter)
@@ -1041,6 +1187,7 @@ mod tests {
                 settings.terminal_scrollback_lines
             );
             prop_assert_eq!(&got.custom_keybindings, &settings.custom_keybindings);
+            prop_assert_eq!(got.auto_update_enabled, settings.auto_update_enabled);
         }
 
         /// Property: Migration idempotence.
@@ -1052,9 +1199,9 @@ mod tests {
             let db_path = dir.path().join("idem.db");
 
             // First init + insert data
-            let r1 = init_db(&db_path).unwrap();
+            let mut r1 = init_db(&db_path).unwrap();
             prop_assert!(!r1.was_recreated);
-            save_workspace_sql(&r1.connection, &ws).unwrap();
+            store_workspace(&mut r1.connection, &ws).unwrap();
             drop(r1);
 
             // Second init on the same file
@@ -1062,7 +1209,7 @@ mod tests {
             prop_assert!(!r2.was_recreated);
 
             // Data must still be present
-            let loaded = load_workspaces_sql(&r2.connection).unwrap();
+            let loaded = read_workspaces(&r2.connection).unwrap();
             prop_assert_eq!(loaded.len(), 1);
             prop_assert_eq!(&loaded[0].id, &ws.id);
             prop_assert_eq!(&loaded[0].name, &ws.name);
@@ -1074,11 +1221,8 @@ mod tests {
         /// also remove all associated panes (ON DELETE CASCADE).
         #[test]
         fn prop_workspace_delete_cascade(ws in arb_workspace()) {
-            let conn = fresh_db();
-            // Need foreign keys enabled for CASCADE
-            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-
-            save_workspace_sql(&conn, &ws).unwrap();
+            let mut conn = fresh_db();
+            store_workspace(&mut conn, &ws).unwrap();
 
             // Verify panes exist
             let pane_count: i64 = conn

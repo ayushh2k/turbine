@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import type { Workspace, PaneConfig, LayoutNode, BoardColumn } from '../types';
-import { findLeafIds, closePane } from './layoutEngine';
+import { findLeafIds, closePane, layoutFromPaneIds, parseLayout } from './layoutEngine';
 
 interface WorkspaceState {
   workspaces: Workspace[];
@@ -75,6 +75,25 @@ function createDefaultWorkspace(name: string): Workspace {
     boardColumns: null,
     panes: [pane],
   };
+}
+
+/** Read saved board columns. Null, which means the default columns, if they are damaged. */
+function parseBoardColumns(json: string | null): BoardColumn[] | null {
+  if (!json) return null;
+  try {
+    const columns: unknown = JSON.parse(json);
+    return Array.isArray(columns) && columns.length > 0 && columns.every(isBoardColumn) ? columns : null;
+  } catch {
+    return null;
+  }
+}
+
+function isBoardColumn(value: unknown): value is BoardColumn {
+  return (
+    typeof value === 'object' && value !== null &&
+    'id' in value && typeof value.id === 'string' &&
+    'label' in value && typeof value.label === 'string'
+  );
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -325,32 +344,41 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   persistAll: async () => {
-    const { workspaces } = get();
-    for (const workspace of workspaces) {
-      await invoke('save_workspace', {
-        workspace: {
-          id: workspace.id,
-          name: workspace.name,
-          tab_color: workspace.tabColor,
-          tab_order: workspace.tabOrder,
-          layout_json: JSON.stringify(workspace.layout),
-          is_active: workspace.id === get().activeWorkspaceId,
-          board_columns_json: workspace.boardColumns ? JSON.stringify(workspace.boardColumns) : null,
-          panes: workspace.panes.map((p) => ({
-            id: p.id,
-            workspace_id: p.workspaceId,
-            pane_type: p.type,
-            working_directory: p.workingDirectory,
-            startup_command: p.startupCommand,
-            auto_launch: p.autoLaunch,
-            env_vars: p.envVars,
-            label: p.label,
-            title: p.title,
-            task_id: p.taskId,
-          })),
-        },
-      });
+    const errors: unknown[] = [];
+    for (const { id } of get().workspaces) {
+      // Each save takes time: skip what was deleted meanwhile and write the latest state.
+      const workspace = get().workspaces.find((w) => w.id === id);
+      if (!workspace) continue;
+
+      try {
+        await invoke('save_workspace', {
+          workspace: {
+            id: workspace.id,
+            name: workspace.name,
+            tab_color: workspace.tabColor,
+            tab_order: workspace.tabOrder,
+            layout_json: JSON.stringify(workspace.layout),
+            is_active: workspace.id === get().activeWorkspaceId,
+            board_columns_json: workspace.boardColumns ? JSON.stringify(workspace.boardColumns) : null,
+            panes: workspace.panes.map((p) => ({
+              id: p.id,
+              workspace_id: p.workspaceId,
+              pane_type: p.type,
+              working_directory: p.workingDirectory,
+              startup_command: p.startupCommand,
+              auto_launch: p.autoLaunch,
+              env_vars: p.envVars,
+              label: p.label,
+              title: p.title,
+              task_id: p.taskId,
+            })),
+          },
+        });
+      } catch (e) {
+        errors.push(e);
+      }
     }
+    if (errors.length > 0) throw errors[0];
   },
 
   restoreAll: async () => {
@@ -377,7 +405,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }>>('load_workspaces');
 
     const workspaces: Workspace[] = rawWorkspaces.map((raw) => {
-      let layout = JSON.parse(raw.layout_json) as LayoutNode;
       let panes: PaneConfig[] = raw.panes.map((p) => ({
         id: p.id,
         workspaceId: p.workspace_id,
@@ -392,36 +419,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }));
 
       if (panes.length === 0) {
-        const pane = createDefaultPane(raw.id);
-        panes = [pane];
-        layout = { type: 'leaf', paneId: pane.id };
-      } else {
-        const leafIds = findLeafIds(layout);
-        if (leafIds.length === 0) {
-          const pane = panes[0];
-          layout = { type: 'leaf', paneId: pane.id };
-        } else {
-          const paneIds = new Set(panes.map((pane) => pane.id));
-          const missingPanes = leafIds
-            .filter((paneId) => !paneIds.has(paneId))
-            .map((paneId) => ({ ...createDefaultPane(raw.id), id: paneId }));
-
-          panes = [
-            ...panes.filter((pane) => leafIds.includes(pane.id)),
-            ...missingPanes,
-          ];
-
-          if (panes.length === 0) {
-            const pane = createDefaultPane(raw.id);
-            panes = [pane];
-            layout = { type: 'leaf', paneId: pane.id };
-          }
-        }
+        panes = [createDefaultPane(raw.id)];
       }
+      const savedLayout = raw.panes.length > 0 ? parseLayout(raw.layout_json) : null;
+      const layout = savedLayout ?? layoutFromPaneIds(panes.map((pane) => pane.id));
 
-      const boardColumns: BoardColumn[] | null = raw.board_columns_json
-        ? JSON.parse(raw.board_columns_json)
-        : null;
+      const leafIds = findLeafIds(layout);
+      const paneIds = new Set(panes.map((pane) => pane.id));
+      const missingPanes = leafIds
+        .filter((paneId) => !paneIds.has(paneId))
+        .map((paneId) => ({ ...createDefaultPane(raw.id), id: paneId }));
+      panes = [...panes.filter((pane) => leafIds.includes(pane.id)), ...missingPanes];
 
       return {
         id: raw.id,
@@ -430,7 +438,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         tabOrder: raw.tab_order,
         layout,
         isActive: raw.is_active,
-        boardColumns,
+        boardColumns: parseBoardColumns(raw.board_columns_json),
         panes,
       };
     });

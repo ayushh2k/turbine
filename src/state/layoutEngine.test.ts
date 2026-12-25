@@ -731,3 +731,80 @@ describe('Combined operations preserve invariants', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// Fixed layouts
+// ---------------------------------------------------------------------------
+
+const leaf = (paneId: string): LayoutNode => ({ type: 'leaf', paneId });
+
+/** A full height on the left, B above C on the right. */
+const oneBesideTwo: LayoutNode = {
+  type: 'split',
+  direction: 'horizontal',
+  ratio: 0.5,
+  children: [
+    leaf('A'),
+    { type: 'split', direction: 'vertical', ratio: 0.5, children: [leaf('B'), leaf('C')] },
+  ],
+};
+
+describe('movePane with ids that are not panes', () => {
+  it.each(['/repo/src/x.ts', '0', ''])('leaves the layout unchanged when dropping %j', (id) => {
+    expect(movePane(oneBesideTwo, id, 'A')).toEqual(oneBesideTwo);
+    expect(movePane(oneBesideTwo, 'A', id)).toEqual(oneBesideTwo);
+  });
+
+  it('still swaps two real panes', () => {
+    expect(findLeafIds(movePane(oneBesideTwo, 'A', 'C'))).toEqual(['C', 'B', 'A']);
+  });
+});
+
+describe('navigatePane stays put when nothing is adjacent', () => {
+  it.each([
+    ['A', 'up', 'A'],
+    ['A', 'down', 'A'],
+    ['A', 'left', 'A'],
+    ['B', 'up', 'B'],
+    ['C', 'right', 'C'],
+    ['B', 'down', 'C'],
+    ['C', 'up', 'B'],
+    ['B', 'left', 'A'],
+    ['C', 'left', 'A'],
+  ] as const)('from %s going %s focuses %s', (from, direction, expected) => {
+    expect(navigatePane(oneBesideTwo, from, direction)).toBe(expected);
+  });
+
+  it('goes to one of the two panes beside A', () => {
+    expect(['B', 'C']).toContain(navigatePane(oneBesideTwo, 'A', 'right'));
+  });
+
+  it('prefers the touching pane over a small one further away', () => {
+    const row: LayoutNode = {
+      type: 'split',
+      direction: 'horizontal',
+      ratio: 0.1,
+      children: [
+        leaf('A'),
+        { type: 'split', direction: 'horizontal', ratio: 0.9, children: [leaf('B'), leaf('C')] },
+      ],
+    };
+    expect(navigatePane(row, 'C', 'left')).toBe('B');
+    expect(navigatePane(row, 'A', 'right')).toBe('B');
+  });
+
+  it('finds neighbours across ratios that do not add up exactly', () => {
+    const uneven: LayoutNode = {
+      type: 'split',
+      direction: 'horizontal',
+      ratio: 1 / 3,
+      children: [
+        { type: 'split', direction: 'horizontal', ratio: 0.7, children: [leaf('A'), leaf('B')] },
+        { type: 'split', direction: 'horizontal', ratio: 0.1, children: [leaf('C'), leaf('D')] },
+      ],
+    };
+    expect(navigatePane(uneven, 'B', 'right')).toBe('C');
+    expect(navigatePane(uneven, 'C', 'left')).toBe('B');
+    expect(navigatePane(uneven, 'D', 'left')).toBe('C');
+  });
+});

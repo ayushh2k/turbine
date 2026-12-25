@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useTaskStore } from '../../state/taskStore';
 import { useWorkspaceStore } from '../../state/workspaceStore';
-import type { Task, TaskStatus } from '../../types';
+import type { BoardColumn, Task, TaskStatus } from '../../types';
 import { DEFAULT_BOARD_COLUMNS } from '../../types';
 import './TaskBoard.css';
 
@@ -55,6 +55,11 @@ interface TaskBoardProps {
   workspaceId: string;
   onFocus?: () => void;
   onRunTask?: (req: RunTaskRequest) => void;
+}
+
+/** Tasks belong to the project but columns to the workspace, so a task's column may be gone. */
+function columnIdOf(task: Task, columns: BoardColumn[]): string | undefined {
+  return columns.some((c) => c.id === task.status) ? task.status : columns[0]?.id;
 }
 
 export function TaskBoard({ projectPath, workspaceId, onFocus, onRunTask }: TaskBoardProps) {
@@ -217,7 +222,7 @@ export function TaskBoard({ projectPath, workspaceId, onFocus, onRunTask }: Task
 
       <div className="task-board__columns">
         {boardColumns.map((col) => {
-          const colTasks = tasks.filter((t) => t.status === col.id);
+          const colTasks = tasks.filter((t) => columnIdOf(t, boardColumns) === col.id);
           const isDragOver = dragOverCol === col.id;
           const isDefault = DEFAULT_BOARD_COLUMNS.some((d) => d.id === col.id);
 
@@ -322,7 +327,7 @@ export function TaskBoard({ projectPath, workspaceId, onFocus, onRunTask }: Task
                                     className="task-board__agent-btn"
                                     onClick={() => {
                                       setActiveRunTaskId(null);
-                                      if (task.status === boardColumns[0]?.id) {
+                                      if (columnIdOf(task, boardColumns) === boardColumns[0]?.id) {
                                         void updateTask({ ...task, status: boardColumns[1]?.id ?? 'in_progress' });
                                       }
                                       onRunTask?.({ task, command: agent.buildCommand(task), agentLabel: agent.label });

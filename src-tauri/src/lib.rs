@@ -42,6 +42,7 @@ pub fn run() {
             }
 
             app.manage(Mutex::new(init_result.connection));
+            app.manage(init_result.instance_lock);
             app.manage(pty_manager::PtyManager::new());
 
             // Initialize file watcher with the app handle for emitting events

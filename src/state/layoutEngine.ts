@@ -295,13 +295,16 @@ function containsPane(node: LayoutNode, paneId: string): boolean {
 
 /**
  * Move (swap) two pane positions in the layout tree.
+ * Returns the layout unchanged unless both ids are panes in it.
  */
 export function movePane(
   layout: LayoutNode,
   fromId: string,
   toId: string
 ): LayoutNode {
-  if (fromId === toId) return layout;
+  if (fromId === toId || !containsPane(layout, fromId) || !containsPane(layout, toId)) {
+    return layout;
+  }
 
   return swapPaneIds(layout, fromId, toId);
 }
@@ -345,6 +348,46 @@ export function findLeafIds(layout: LayoutNode): string[] {
     ...findLeafIds(layout.children[0]),
     ...findLeafIds(layout.children[1]),
   ];
+}
+
+/**
+ * Read a saved layout. Returns null if any part of it is damaged.
+ */
+export function parseLayout(json: string): LayoutNode | null {
+  try {
+    const layout = readLayoutNode(JSON.parse(json));
+    const ids = layout ? findLeafIds(layout) : [];
+    return new Set(ids).size === ids.length ? layout : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLayoutNode(value: unknown): LayoutNode | null {
+  if (typeof value !== 'object' || value === null || !('type' in value)) return null;
+
+  if (value.type === 'leaf') {
+    return 'paneId' in value && typeof value.paneId === 'string'
+      ? { type: 'leaf', paneId: value.paneId }
+      : null;
+  }
+
+  if (value.type !== 'split' || !('direction' in value && 'ratio' in value && 'children' in value)) return null;
+  const { direction, ratio, children } = value;
+  if (direction !== 'horizontal' && direction !== 'vertical') return null;
+  if (typeof ratio !== 'number' || ratio <= 0 || ratio >= 1) return null;
+  if (!Array.isArray(children) || children.length !== 2) return null;
+
+  const first = readLayoutNode(children[0]);
+  const second = readLayoutNode(children[1]);
+  return first && second ? { type: 'split', direction, ratio, children: [first, second] } : null;
+}
+
+/**
+ * Lay out existing panes evenly, for when their saved layout is lost.
+ */
+export function layoutFromPaneIds(paneIds: string[]): LayoutNode {
+  return buildBalancedTree(paneIds, 'horizontal');
 }
 
 /**
@@ -394,6 +437,9 @@ export function computePaneBounds(
 
 type Direction = 'up' | 'down' | 'left' | 'right';
 
+/** Bounds are products of ratios, so edges that touch can differ by a rounding error. */
+const EDGE_TOLERANCE = 1e-6;
+
 /**
  * Find the geometrically adjacent pane in the given direction.
  * Returns the adjacent pane ID, or the current pane ID if no neighbor exists.
@@ -407,34 +453,23 @@ export function navigatePane(
   const current = bounds.find((b) => b.paneId === currentPaneId);
   if (!current) return currentPaneId;
 
-  const cx = current.x + current.w / 2;
-  const cy = current.y + current.h / 2;
+  const horizontal = direction === 'left' || direction === 'right';
+  const centreDistance = (b: PaneBounds) =>
+    Math.hypot(b.x + b.w / 2 - (current.x + current.w / 2), b.y + b.h / 2 - (current.y + current.h / 2));
 
-  let best: PaneBounds | null = null;
-  let bestDist = Infinity;
+  const adjacent = bounds.filter((b) => {
+    const gap = {
+      left: current.x - (b.x + b.w),
+      right: b.x - (current.x + current.w),
+      up: current.y - (b.y + b.h),
+      down: b.y - (current.y + current.h),
+    }[direction];
+    const overlap = horizontal
+      ? Math.min(current.y + current.h, b.y + b.h) - Math.max(current.y, b.y)
+      : Math.min(current.x + current.w, b.x + b.w) - Math.max(current.x, b.x);
+    return Math.abs(gap) <= EDGE_TOLERANCE && overlap > EDGE_TOLERANCE;
+  });
 
-  for (const b of bounds) {
-    if (b.paneId === currentPaneId) continue;
-
-    const bx = b.x + b.w / 2;
-    const by = b.y + b.h / 2;
-
-    let isCandidate = false;
-    switch (direction) {
-      case 'left':  isCandidate = bx < cx; break;
-      case 'right': isCandidate = bx > cx; break;
-      case 'up':    isCandidate = by < cy; break;
-      case 'down':  isCandidate = by > cy; break;
-    }
-
-    if (!isCandidate) continue;
-
-    const dist = Math.hypot(bx - cx, by - cy);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = b;
-    }
-  }
-
-  return best?.paneId ?? currentPaneId;
+  adjacent.sort((a, b) => centreDistance(a) - centreDistance(b));
+  return adjacent[0]?.paneId ?? currentPaneId;
 }

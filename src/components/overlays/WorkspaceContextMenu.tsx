@@ -1,6 +1,6 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { useWorkspaceStore } from '../../state/workspaceStore';
-import { ContextMenu, ColorPicker, type ContextMenuItem } from './ContextMenu';
+import { ContextMenu, ColorPicker, useDismiss, type ContextMenuItem } from './ContextMenu';
 
 interface MenuState {
   x: number;
@@ -12,7 +12,7 @@ interface MenuState {
  * Hook that provides workspace tab context menu state and handler.
  * Returns the handler to pass to TabBar and the menu element to render.
  */
-export function useWorkspaceContextMenu() {
+export function useWorkspaceContextMenu(onDeleteWorkspace: (workspaceId: string) => void) {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [showColorPicker, setShowColorPicker] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -22,7 +22,6 @@ export function useWorkspaceContextMenu() {
     workspaces,
     renameWorkspace,
     duplicateWorkspace,
-    deleteWorkspace,
     setWorkspaceColor,
   } = useWorkspaceStore();
 
@@ -70,7 +69,7 @@ export function useWorkspaceContextMenu() {
             menu.workspaceId,
             startRename,
             duplicateWorkspace,
-            deleteWorkspace,
+            onDeleteWorkspace,
             () => setShowColorPicker(true),
             closeMenu,
           )}
@@ -78,17 +77,15 @@ export function useWorkspaceContextMenu() {
       )}
 
       {menu && showColorPicker && (
-        <div
-          className="ctx-menu"
-          style={{ position: 'fixed', left: menu.x, top: menu.y, zIndex: 1001 }}
-        >
-          <ColorPicker
-            onSelect={(color) => {
-              setWorkspaceColor(menu.workspaceId, color);
-              closeMenu();
-            }}
-          />
-        </div>
+        <ColorPickerPopup
+          x={menu.x}
+          y={menu.y}
+          onClose={closeMenu}
+          onSelect={(color) => {
+            setWorkspaceColor(menu.workspaceId, color);
+            closeMenu();
+          }}
+        />
       )}
 
       {renaming && (
@@ -115,6 +112,28 @@ export function useWorkspaceContextMenu() {
   return { handleContextMenu, menuElement };
 }
 
+interface ColorPickerPopupProps {
+  x: number;
+  y: number;
+  onClose: () => void;
+  onSelect: (color: string) => void;
+}
+
+function ColorPickerPopup({ x, y, onClose, onSelect }: ColorPickerPopupProps) {
+  const popupRef = useRef<HTMLDivElement>(null);
+  useDismiss(popupRef, onClose);
+
+  return (
+    <div
+      ref={popupRef}
+      className="ctx-menu"
+      style={{ position: 'fixed', left: x, top: y, zIndex: 1001 }}
+    >
+      <ColorPicker onSelect={onSelect} />
+    </div>
+  );
+}
+
 function buildMenuItems(
   workspaceId: string,
   startRename: (id: string) => void,
@@ -138,6 +157,7 @@ function buildMenuItems(
     {
       label: 'Assign Color',
       action: showColorPicker,
+      keepOpen: true,
     },
     {
       label: 'Delete',

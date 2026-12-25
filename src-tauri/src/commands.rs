@@ -42,10 +42,19 @@ pub fn save_workspace(
     db: State<'_, DbState>,
     workspace: WorkspaceConfig,
 ) -> Result<(), String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    store_workspace(&mut conn, &workspace)
+}
 
-    // Upsert workspace row
-    conn.execute(
+/// Replace a workspace and its panes. All or nothing: a pane that fails to save must
+/// not leave the workspace without the panes it had.
+pub(crate) fn store_workspace(
+    conn: &mut Connection,
+    workspace: &WorkspaceConfig,
+) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    tx.execute(
         "INSERT INTO workspaces (id, name, tab_color, tab_order, layout_json, is_active, board_columns_json, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
@@ -68,8 +77,7 @@ pub fn save_workspace(
     )
     .map_err(|e| e.to_string())?;
 
-    // Delete existing panes for this workspace, then re-insert
-    conn.execute(
+    tx.execute(
         "DELETE FROM panes WHERE workspace_id = ?1",
         rusqlite::params![workspace.id],
     )
@@ -77,8 +85,10 @@ pub fn save_workspace(
 
     for pane in &workspace.panes {
         let env_json = serde_json::to_string(&pane.env_vars).map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO panes (id, workspace_id, pane_type, working_directory, startup_command, auto_launch, env_vars_json, label, title, task_id)
+        // REPLACE because a pane detached into this workspace still has a row under
+        // the one it came from until that workspace is saved too.
+        tx.execute(
+            "INSERT OR REPLACE INTO panes (id, workspace_id, pane_type, working_directory, startup_command, auto_launch, env_vars_json, label, title, task_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 pane.id,
@@ -96,13 +106,16 @@ pub fn save_workspace(
         .map_err(|e| e.to_string())?;
     }
 
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn load_workspaces(db: State<'_, DbState>) -> Result<Vec<WorkspaceConfig>, String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
+    read_workspaces(&conn)
+}
 
+pub(crate) fn read_workspaces(conn: &Connection) -> Result<Vec<WorkspaceConfig>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, name, tab_color, tab_order, layout_json, is_active, board_columns_json FROM workspaces ORDER BY tab_order",
@@ -130,7 +143,7 @@ pub fn load_workspaces(db: State<'_, DbState>) -> Result<Vec<WorkspaceConfig>, S
             row_result.map_err(|e| e.to_string())?;
 
         // Load panes for this workspace
-        let panes = load_panes_for_workspace(&conn, &id)?;
+        let panes = load_panes_for_workspace(conn, &id)?;
 
         workspaces.push(WorkspaceConfig {
             id,
@@ -217,7 +230,12 @@ pub fn delete_workspace(db: State<'_, DbState>, workspace_id: String) -> Result<
 
 #[tauri::command]
 pub fn save_settings(db: State<'_, DbState>, settings: AppSettings) -> Result<(), String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    store_settings(&mut conn, settings)
+}
+
+pub(crate) fn store_settings(conn: &mut Connection, settings: AppSettings) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     let pairs: Vec<(&str, String)> = vec![
         ("theme", settings.theme),
@@ -234,7 +252,7 @@ pub fn save_settings(db: State<'_, DbState>, settings: AppSettings) -> Result<()
     ];
 
     for (key, value) in pairs {
-        conn.execute(
+        tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value],
@@ -242,11 +260,11 @@ pub fn save_settings(db: State<'_, DbState>, settings: AppSettings) -> Result<()
         .map_err(|e| e.to_string())?;
     }
 
-    conn.execute("DELETE FROM keybindings", [])
+    tx.execute("DELETE FROM keybindings", [])
         .map_err(|e| e.to_string())?;
 
     for (action, binding) in &settings.custom_keybindings {
-        conn.execute(
+        tx.execute(
             "INSERT INTO keybindings (action, binding) VALUES (?1, ?2)
              ON CONFLICT(action) DO UPDATE SET binding = excluded.binding",
             rusqlite::params![action, binding],
@@ -254,12 +272,16 @@ pub fn save_settings(db: State<'_, DbState>, settings: AppSettings) -> Result<()
         .map_err(|e| e.to_string())?;
     }
 
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn load_settings(db: State<'_, DbState>) -> Result<AppSettings, String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
+    read_settings(&conn)
+}
+
+pub(crate) fn read_settings(conn: &Connection) -> Result<AppSettings, String> {
 
     let get = |key: &str| -> Result<Option<String>, String> {
         let mut stmt = conn
@@ -284,7 +306,7 @@ pub fn load_settings(db: State<'_, DbState>) -> Result<AppSettings, String> {
         .unwrap_or(true);
 
     // Load keybindings
-    let custom_keybindings = load_keybindings_inner(&conn)?;
+    let custom_keybindings = load_keybindings_inner(conn)?;
 
     Ok(AppSettings {
         theme,
@@ -322,6 +344,10 @@ fn load_keybindings_inner(conn: &Connection) -> Result<HashMap<String, String>, 
 #[tauri::command]
 pub fn save_theme(db: State<'_, DbState>, theme: CustomThemeRecord) -> Result<(), String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
+    store_theme(&conn, &theme)
+}
+
+pub(crate) fn store_theme(conn: &Connection, theme: &CustomThemeRecord) -> Result<(), String> {
 
     conn.execute(
         "INSERT INTO themes (id, name, theme_json, is_builtin) VALUES (?1, ?2, ?3, 0)
@@ -339,6 +365,10 @@ pub fn save_theme(db: State<'_, DbState>, theme: CustomThemeRecord) -> Result<()
 #[tauri::command]
 pub fn load_themes(db: State<'_, DbState>) -> Result<Vec<CustomThemeRecord>, String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
+    read_themes(&conn)
+}
+
+pub(crate) fn read_themes(conn: &Connection) -> Result<Vec<CustomThemeRecord>, String> {
     let mut stmt = conn
         .prepare("SELECT id, name, theme_json FROM themes WHERE is_builtin = 0 ORDER BY name")
         .map_err(|e| e.to_string())?;
@@ -771,18 +801,17 @@ pub fn save_log_sources(
     pane_id: String,
     sources: Vec<LogSourceConfig>,
 ) -> Result<(), String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    // Delete existing rows for this pane_id
-    conn.execute(
+    tx.execute(
         "DELETE FROM log_sources WHERE pane_id = ?1",
         rusqlite::params![pane_id],
     )
     .map_err(|e| e.to_string())?;
 
-    // Insert all provided sources
     for source in &sources {
-        conn.execute(
+        tx.execute(
             "INSERT INTO log_sources (id, pane_id, source_type, display_name, color, params_json, sort_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
@@ -798,7 +827,7 @@ pub fn save_log_sources(
         .map_err(|e| e.to_string())?;
     }
 
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

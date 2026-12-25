@@ -11,11 +11,12 @@ import { DiffViewer } from '../viewers/DiffViewer';
 import { SwarmPanel } from '../swarm/SwarmPanel';
 import { LogDashboardPane } from '../panes/log-dashboard';
 import { PaneToolbar } from './PaneToolbar';
-import { CloseConfirmDialog } from '../overlays/CloseConfirmDialog';
 import { usePaneStatus } from '../../hooks/usePtyStatus';
-import { usePtyStatusStore } from '../../hooks/usePtyStatus';
 import { useWorkspaceStore } from '../../state/workspaceStore';
 import './PaneContainer.css';
+
+/** Marks a drag of a pane, so files, task cards and tabs dropped here are not taken for one. */
+const PANE_DRAG_TYPE = 'application/turbine-pane-id';
 
 function getPaneTypeLabel(pane: PaneConfig): string {
   const filename = pane.workingDirectory?.replace(/\\/g, '/').split('/').pop();
@@ -258,7 +259,6 @@ function LeafPane({
   const [isDragging, setIsDragging] = useState(false);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [editingTitleValue, setEditingTitleValue] = useState('');
-  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const leafRef = useRef<HTMLDivElement>(null);
   const dragLeaveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -274,7 +274,7 @@ function LeafPane({
   // Drag handle initiates the drag (not the whole pane, so terminals still work)
   const handleDragStart = useCallback(
     (e: DragEvent<HTMLDivElement>) => {
-      e.dataTransfer.setData('text/plain', paneId);
+      e.dataTransfer.setData(PANE_DRAG_TYPE, paneId);
       e.dataTransfer.effectAllowed = 'move';
       // Use the pane element as the drag image for a nice preview
       if (leafRef.current) {
@@ -289,6 +289,14 @@ function LeafPane({
   // The outer pane div is a drop target
   const handleDragOver = useCallback(
     (e: DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer.types.includes(PANE_DRAG_TYPE)) {
+        // Unless refused here, the webview opens a dropped file in place of the app
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'none';
+        }
+        return;
+      }
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       // Cancel any pending drag-leave since we're still inside this pane
@@ -317,7 +325,7 @@ function LeafPane({
         dragLeaveTimeout.current = null;
       }
       setIsDragOver(false);
-      const sourceId = e.dataTransfer.getData('text/plain');
+      const sourceId = e.dataTransfer.getData(PANE_DRAG_TYPE);
       if (sourceId && sourceId !== paneId && onMovePane) {
         onMovePane(sourceId, paneId);
       }
@@ -338,24 +346,7 @@ function LeafPane({
   const handleFocusPane = useCallback(() => onFocusPane(paneId), [onFocusPane, paneId]);
   const handleSplitH = useCallback(() => onSplitH(paneId), [onSplitH, paneId]);
   const handleSplitV = useCallback(() => onSplitV(paneId), [onSplitV, paneId]);
-  const handleClosePane = useCallback(() => {
-    // Check if this is a terminal with a running process
-    if (pane?.type === 'terminal') {
-      const entry = usePtyStatusStore.getState().statuses.get(paneId);
-      if (entry && entry.status === 'running') {
-        setShowCloseConfirm(true);
-        return;
-      }
-    }
-    onClosePane(paneId);
-  }, [onClosePane, paneId, pane?.type]);
-  const handleConfirmClose = useCallback(() => {
-    setShowCloseConfirm(false);
-    onClosePane(paneId);
-  }, [onClosePane, paneId]);
-  const handleCancelClose = useCallback(() => {
-    setShowCloseConfirm(false);
-  }, []);
+  const handleClosePane = useCallback(() => onClosePane(paneId), [onClosePane, paneId]);
   const handleDetachPane = useCallback(() => onDetachPane?.(paneId), [onDetachPane, paneId]);
   
   const handleActiveFileChange = useCallback(
@@ -526,6 +517,7 @@ function LeafPane({
           onSplitH={handleSplitH}
           onSplitV={handleSplitV}
           onClosePane={handleClosePane}
+          onDetachPane={onDetachPane ? handleDetachPane : undefined}
           onRestart={restartPane}
         />
       )}
@@ -588,12 +580,6 @@ function LeafPane({
         onStartupCommandChange={onPaneConfigChange && pane?.type === 'terminal' ? handleStartupCommandChange : undefined}
         onRunCommand={pane?.type === 'terminal' ? handleRunCommand : undefined}
       />}
-      {showCloseConfirm && (
-        <CloseConfirmDialog
-          onConfirm={handleConfirmClose}
-          onCancel={handleCancelClose}
-        />
-      )}
     </div>
   );
 }
