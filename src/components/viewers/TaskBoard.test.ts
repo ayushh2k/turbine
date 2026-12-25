@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
+import { execFileSync } from 'node:child_process';
 import { createElement } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { Task } from '../../types';
-import { TaskBoard } from './TaskBoard';
+import { BUILTIN_AGENTS, TaskBoard } from './TaskBoard';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -52,4 +53,12 @@ it('moves such a task to the second column when it is run', () => {
   expect(invoke).toHaveBeenCalledWith('save_task', {
     task: expect.objectContaining({ id: 'in a lost column', status: 'in_progress' }),
   });
+});
+
+it.skipIf(process.platform === 'win32').each(BUILTIN_AGENTS)('gives $label the task text exactly as written', (agent) => {
+  const title = 'Remove `echo RAN` $(echo RAN) $HOME "x" it\'s';
+  const command = agent.buildCommand({ ...task('t', 'todo'), title, description: 'line 1\nline 2' });
+  const [program] = command.split(' ');
+  const out = execFileSync('/bin/sh', ['-c', `${program}() { for last; do :; done; printf %s "$last"; }; ${command}`], { encoding: 'utf8' });
+  expect(out).toBe(`${title}. line 1\nline 2`);
 });

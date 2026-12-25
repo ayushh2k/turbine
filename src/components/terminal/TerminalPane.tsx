@@ -20,6 +20,7 @@ import { useSearchStore } from '../../state/searchStore';
 import { spawnPaneSession, type StartupCommand } from '../../state/terminalSession';
 import { allTerminals, getTerminal, registerTerminal } from '../../state/terminalRegistry';
 import { attachPtyConsumer } from '../../utils/ptyData';
+import { hasControlCharacters, shellQuote } from '../../utils/shellQuote';
 import { isTerminalReport, stripPasteMarkers } from '../../utils/terminalInput';
 import '@xterm/xterm/css/xterm.css';
 import './TerminalPane.css';
@@ -614,16 +615,10 @@ function TerminalPaneInner({
     e.preventDefault();
     setFileDragOver(false);
     const filePath = e.dataTransfer.getData('application/turbine-filepath');
-    if (filePath) {
-      // Quote the path if it contains spaces
-      const safePath = filePath.includes(' ') ? `"${filePath}"` : filePath;
-      const encoder = new TextEncoder();
-      invoke('pty_write', {
-        paneId,
-        data: Array.from(encoder.encode(safePath)),
-      }).catch(() => {});
+    if (filePath && !hasControlCharacters(filePath)) {
+      terminalRef.current?.paste(shellQuote(filePath));
     }
-  }, [paneId]);
+  }, []);
 
   return (
     <div className={`terminal-pane${fileDragOver ? ' terminal-pane--file-drag-over' : ''}`} data-pane-id={paneId} onClick={handleFocus} onContextMenu={handleContextMenuEvent} onDragOver={handleFileDragOver} onDragLeave={handleFileDragLeave} onDrop={handleFileDrop}>

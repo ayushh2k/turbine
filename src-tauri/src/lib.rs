@@ -4,6 +4,7 @@ pub mod db;
 pub mod debug_bridge;
 pub mod file_ops;
 pub mod pty_manager;
+pub mod shell_template;
 pub mod swarm_engine;
 pub mod types;
 pub mod updater;

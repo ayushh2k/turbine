@@ -463,11 +463,12 @@ fn should_skip_path(name: &str) -> bool {
 // Git status and diff
 // ---------------------------------------------------------------------------
 
-/// Git in `dir`, without the optional index lock that could make another git command fail.
+/// Git in `dir`, without the optional index lock that could make another git command fail
+/// and without the monitor program that the repository's own config may name.
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
-        .arg("--no-optional-locks")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .current_dir(dir)
         .stdin(Stdio::null());
     command
@@ -627,7 +628,14 @@ fn tracked_diff(top: &Path, base: &str, max_bytes: usize) -> Result<Vec<u8>, Str
         .args(["-c", "core.quotePath=false"])
         // `git diff` takes the index lock for this refresh even with --no-optional-locks.
         .args(["-c", "diff.autoRefreshIndex=false"])
-        .args(["diff", "--no-color", base, "--"])
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            "--",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1275,6 +1283,30 @@ mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_cannot_make_git_run_its_programs() {
+        let repo = repo_with(&[("a.txt", "one\n")]);
+        let marker = repo.path().join("ran");
+        let program = format!("touch '{}'; false", marker.display());
+        put(repo.path(), ".gitattributes", "*.txt diff=evil\n");
+        put(repo.path(), "a.txt", "two\n");
+        for key in [
+            "core.fsmonitor",
+            "diff.external",
+            "diff.evil.command",
+            "diff.evil.textconv",
+        ] {
+            git(repo.path(), &["config", key, &program]);
+        }
+
+        git_status(text(repo.path())).unwrap();
+        assert!(!marker.exists(), "git status ran a program");
+        let diff = workspace_diff(repo.path()).unwrap().diff;
+        assert!(!marker.exists(), "git diff ran a program");
+        assert!(diff.contains("+two"));
     }
 
     #[test]
