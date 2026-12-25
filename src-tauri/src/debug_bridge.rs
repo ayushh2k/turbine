@@ -76,6 +76,28 @@ fn http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
     );
 }
 
+/// Browsers put an `Origin` header on every cross-site POST and a page's own name in `Host`,
+/// so a local tool such as curl is the only caller that passes both checks.
+#[cfg(debug_assertions)]
+fn is_local_tool(head: &str) -> bool {
+    let mut hosts = 0;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("origin") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("host") {
+            hosts += 1;
+            if !matches!(value.trim(), "127.0.0.1:4446" | "localhost:4446") {
+                return false;
+            }
+        }
+    }
+    hosts == 1
+}
+
 #[cfg(not(debug_assertions))]
 pub fn start(_handle: AppHandle) {}
 
@@ -133,6 +155,11 @@ pub fn start(handle: AppHandle) {
                 continue;
             };
 
+            if !is_local_tool(&head) {
+                http_response(&mut stream, "403 Forbidden", "not a local tool");
+                continue;
+            }
+
             if head.starts_with("GET /ping") {
                 http_response(&mut stream, "200 OK", "pong");
                 continue;
@@ -186,4 +213,24 @@ pub fn start(handle: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::is_local_tool;
+
+    #[test]
+    fn only_requests_that_no_web_page_can_make_are_accepted() {
+        let ok = "POST /eval HTTP/1.1\r\nHost: 127.0.0.1:4446\r\nContent-Length: 2";
+        assert!(is_local_tool(ok));
+        for bad in [
+            "POST /eval HTTP/1.1\r\nHost: 127.0.0.1:4446\r\nOrigin: https://evil.example",
+            "POST /eval HTTP/1.1\r\nhost: 127.0.0.1:4446\r\norigin: null",
+            "POST /eval HTTP/1.1\r\nHost: evil.example:4446",
+            "POST /eval HTTP/1.1\r\nHost: 127.0.0.1:4446\r\nHost: evil.example",
+            "POST /eval HTTP/1.0",
+        ] {
+            assert!(!is_local_tool(bad), "{bad}");
+        }
+    }
 }

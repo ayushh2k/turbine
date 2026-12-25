@@ -14,15 +14,6 @@ use crate::types::{SwarmAgent, WorkflowStep};
 
 type DbState = Mutex<Connection>;
 
-/// Resolve template variables in a CLI command template.
-fn resolve_template(template: &str, vars: &HashMap<&str, &str>) -> String {
-    let mut result = template.to_string();
-    for (key, value) in vars {
-        result = result.replace(&format!("{{{{{}}}}}", key), value);
-    }
-    result
-}
-
 fn is_live(status: &str) -> bool {
     matches!(status, "pending" | "running")
 }
@@ -306,7 +297,7 @@ fn launch_ready_steps(conn: &Connection, run_id: &str) -> Result<Vec<SwarmAgent>
         vars.insert("task.title", prompt_str);
         vars.insert("task.description", "");
 
-        let resolved_command = resolve_template(&preset_template, &vars);
+        let resolved_command = crate::shell_template::fill(&preset_template, &vars);
 
         agents.push(start_agent(
             conn,
@@ -827,10 +818,24 @@ mod tests {
         assert_eq!(run_status(&conn), "Failed");
     }
 
+    #[cfg(unix)]
+    fn shell(command: &str) -> String {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_step_gets_the_prompt_the_directory_and_the_output_before_it() {
         let (_dir, mut conn) = db();
-        add_preset(&conn, "echo", "[{{prompt}}][{{cwd}}][{{previous_output}}]");
+        add_preset(
+            &conn,
+            "echo",
+            "printf %s \"[{{prompt}}][{{cwd}}][{{previous_output}}]\"",
+        );
         let mut first = step(RUN, 0, &[]);
         first.preset_id = "echo".to_string();
         let mut second = step(RUN, 1, &[0]);
@@ -839,12 +844,22 @@ mod tests {
         save_steps(&mut conn, &[first, second]).unwrap();
 
         let agents = launch_ready_steps(&conn, RUN).unwrap();
-        assert_eq!(agents[0].command, "[shared prompt][/project][]");
+        assert_eq!(shell(&agents[0].command), "[shared prompt][/project][]");
 
         set_run_status(&conn, "Paused");
-        advance_run(&mut conn, RUN, &agents[0].pane_id, Some(0), Some("done")).unwrap();
+        advance_run(
+            &mut conn,
+            RUN,
+            &agents[0].pane_id,
+            Some(0),
+            Some("$(echo RAN)"),
+        )
+        .unwrap();
         let next = resume_run(&mut conn, RUN).unwrap();
-        assert_eq!(next[0].command, "[own prompt][/project][done]");
+        assert_eq!(
+            shell(&next[0].command),
+            "[own prompt][/project][$(echo RAN)]"
+        );
     }
 
     #[test]

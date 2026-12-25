@@ -9,6 +9,7 @@ import type {
   SystemdJournalParams,
   CustomCommandParams,
 } from '../types';
+import { shellQuote, shellQuotePath } from './shellQuote';
 
 /** Wire shape of a log source as the Rust backend stores it (snake_case, params as JSON string). */
 export interface RustLogSourceConfig {
@@ -60,7 +61,7 @@ export function generateCommand(source: LogSourceConfig): string {
     case 'local_file': {
       const params = source.params as LocalFileParams;
       // -F keeps following the path when the log is rotated.
-      return `tail -F ${params.filePath}`;
+      return `tail -F ${shellQuotePath(params.filePath)}`;
     }
 
     case 'docker_container': {
@@ -68,33 +69,33 @@ export function generateCommand(source: LogSourceConfig): string {
       // Default --tail: without it docker dumps the container's entire log
       // history at full speed, which floods the event pipeline.
       const parts = ['docker', 'logs', '-f', '--tail', String(params.tail ?? 1000)];
-      parts.push(params.containerNameOrId);
+      parts.push(shellQuote(params.containerNameOrId));
       return parts.join(' ');
     }
 
     case 'ssh_remote': {
       const params = source.params as SshRemoteParams;
       const parts = ['ssh'];
-      const user = params.user ?? '$(whoami)';
-      parts.push(`${user}@${params.host}`);
       if (params.port != null) {
         parts.push('-p', String(params.port));
       }
       if (params.identityFile != null) {
-        parts.push('-i', params.identityFile);
+        parts.push('-i', shellQuotePath(params.identityFile));
       }
-      parts.push(`"tail -f ${params.remoteFilePath}"`);
+      parts.push('--', shellQuote(params.user ? `${params.user}@${params.host}` : params.host));
+      // Quoted once for the remote shell and once for the local one.
+      parts.push(shellQuote(`tail -f ${shellQuotePath(params.remoteFilePath)}`));
       return parts.join(' ');
     }
 
     case 'kubernetes_pod': {
       const params = source.params as KubernetesPodParams;
-      const parts = ['kubectl', 'logs', '-f', params.podName];
+      const parts = ['kubectl', 'logs', '-f', shellQuote(params.podName)];
       if (params.namespace != null) {
-        parts.push('-n', params.namespace);
+        parts.push('-n', shellQuote(params.namespace));
       }
       if (params.containerName != null) {
-        parts.push('-c', params.containerName);
+        parts.push('-c', shellQuote(params.containerName));
       }
       parts.push(`--tail=${params.tail ?? 1000}`);
       return parts.join(' ');
@@ -102,7 +103,7 @@ export function generateCommand(source: LogSourceConfig): string {
 
     case 'systemd_journal': {
       const params = source.params as SystemdJournalParams;
-      const parts = ['journalctl', '-f', '-u', params.unitName];
+      const parts = ['journalctl', '-f', '-u', shellQuote(params.unitName)];
       if (params.lines != null) {
         parts.push(`--lines=${params.lines}`);
       }

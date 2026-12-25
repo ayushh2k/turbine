@@ -625,15 +625,6 @@ pub fn load_mailbox_messages(db: State<'_, DbState>, swarm_run_id: String) -> Re
 
 // ── Swarm Agent Commands ──────────────────────────────────────────────
 
-/// Resolve template variables in a CLI command template.
-fn resolve_template(template: &str, vars: &std::collections::HashMap<&str, &str>) -> String {
-    let mut result = template.to_string();
-    for (key, value) in vars {
-        result = result.replace(&format!("{{{{{}}}}}", key), value);
-    }
-    result
-}
-
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn swarm_spawn_agent(
@@ -677,7 +668,7 @@ pub fn swarm_spawn_agent(
     vars.insert("task.description", desc_str);
     vars.insert("cwd", cwd_str);
 
-    let resolved_command = resolve_template(&preset.cli_command_template, &vars);
+    let resolved_command = crate::shell_template::fill(&preset.cli_command_template, &vars);
 
     let linked_step = if let Some(step_id) = workflow_step_id.as_deref() {
         Some(
