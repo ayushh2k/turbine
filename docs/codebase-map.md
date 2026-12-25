@@ -14,7 +14,7 @@ Turbine is a Tauri desktop app with a clean frontend/backend split:
 
 The app has three core responsibilities:
 
-1. Render tiled workspaces made of terminal, code, media, task, and swarm panes.
+1. Render tiled workspaces made of terminal, code, media, task, diff, swarm, and log dashboard panes.
 2. Manage native PTY processes, file I/O, SQLite persistence, and updates.
 3. Coordinate multi-agent "swarm" workflows on top of the terminal system.
 
@@ -50,17 +50,16 @@ If you want to understand how the app behaves as a whole, start here.
 
 UI building blocks. The most important files are:
 
-- `PaneContainer.tsx`: recursively renders the binary layout tree
-- `TerminalPane.tsx`: xterm.js integration and PTY session lifecycle
-- `CodeViewer.tsx`: CodeMirror file viewer/editor with external file watching
-- `SwarmPanel.tsx`: swarm run orchestration UI
-- `TaskBoard.tsx`: per-project kanban board
-- `TabBar.tsx`: workspace tabs and top-level navigation
-- `SettingsPanel.tsx`: user settings and theme preferences
+- `layout/PaneContainer.tsx`: recursively renders the binary layout tree
+- `terminal/TerminalPane.tsx`: xterm.js integration and PTY session lifecycle
+- `viewers/CodeViewer.tsx`: CodeMirror file viewer/editor with external file watching
+- `swarm/SwarmPanel.tsx`: swarm run orchestration UI
+- `viewers/TaskBoard.tsx`: per-project kanban board
+- `layout/TabBar.tsx`: workspace tabs and top-level navigation
+- `settings/SettingsPanel.tsx`: user settings and theme preferences
 
-The directory is intentionally flat today. That keeps browsing easy for small and
-medium components, but contributors should expect a future split into feature
-subfolders as the app grows.
+Components are grouped into `layout`, `overlays`, `panes`, `settings`, `swarm`,
+`terminal`, and `viewers`.
 
 ### `src/state/`
 
@@ -72,7 +71,11 @@ Zustand stores and stateful app helpers:
 - `taskStore.ts`: task board persistence
 - `agentStore.ts`: agent presets
 - `terminalSession.ts`: PTY spawn/write helpers
+- `terminalRegistry.ts`: keeps a terminal and its shell alive while its pane is unmounted
 - `layoutEngine.ts`: pure layout tree operations
+- `keybindingManager.ts`: global shortcuts
+- `logDashboardStore.ts`: log dashboard entries and filters
+- `searchStore.ts`, `notificationStore.ts`: cross-pane search and toasts
 
 If you're changing app behavior, there is a good chance the relevant logic lives
 here even if the trigger starts in a component.
@@ -83,6 +86,7 @@ Focused glue logic that would otherwise bloat components:
 
 - `useAppStartup.ts`: startup flow
 - `usePtyStatus.ts`: PTY status and lifecycle tracking
+- `usePtyAttention.ts`: notifies when a background pane rings the bell
 - `useBroadcast.ts`: broadcast mode input fan-out
 - `useWorkspaceKeybindings.ts`: keyboard shortcuts for the active workspace
 - `useCommandBlocks.ts`: terminal command segmentation
@@ -102,8 +106,8 @@ learn the main domain objects:
 ### `src/themes/` and `src/utils/`
 
 - `themes/`: built-in themes and theme application logic
-- `utils/`: focused helpers such as language detection, media file detection,
-  workspace root derivation, and folder opening
+- `utils/`: focused helpers such as PTY output delivery (`ptyData.ts`), log parsing,
+  language detection, media file detection, and folder opening
 
 ## Backend Map
 
@@ -123,7 +127,8 @@ The native terminal layer:
 - spawns shell processes using `portable-pty`
 - writes stdin to panes
 - resizes terminals
-- emits `pty_output` and `pty_exit`
+- buffers output, signals `pty_data_ready`, and serves the bytes through `pty_take_output`
+- emits `pty_exit` and `pty_attention`
 - kills sessions on demand or app exit
 
 ### `src-tauri/src/commands.rs`
@@ -135,6 +140,7 @@ The main IPC command surface. It currently includes:
 - task CRUD
 - agent preset CRUD
 - swarm run / message / agent / workflow-step persistence
+- log source and filter preset persistence
 
 This file is readable, but it is also one of the biggest backend hotspots.
 When adding new backend capabilities, prefer grouping related commands together
@@ -160,6 +166,11 @@ Native file operations:
 Workflow dependency evaluation for swarm runs. It decides which workflow steps
 are ready after an agent completes.
 
+### `src-tauri/src/updater.rs` and `src-tauri/src/debug_bridge.rs`
+
+Update check and install, and a script bridge into the running app that only
+exists in debug builds.
+
 ## Runtime Flow
 
 The most important end-to-end flows are:
@@ -169,21 +180,24 @@ The most important end-to-end flows are:
 1. `src/main.tsx` mounts the app.
 2. `src/App.tsx` calls `useAppStartup.ts`.
 3. Startup loads settings, themes, and persisted workspaces.
-4. Any auto-launch panes write their startup commands into existing PTYs.
+4. Terminals start their shells as they mount. Auto-launch commands follow one
+   after another, spaced by the launch delay setting.
 
 ### Terminal session
 
 1. `TerminalPane.tsx` creates an xterm instance.
 2. `terminalSession.ts` invokes `pty_spawn`.
-3. `pty_manager.rs` spawns the shell and emits `pty_output`.
-4. The frontend listens for terminal output and writes it into xterm.
+3. `pty_manager.rs` spawns the shell, buffers its output, and emits `pty_data_ready`.
+4. `ptyData.ts` pulls the bytes with `pty_take_output` and hands them to every
+   consumer of the pane, such as xterm.
 
 ### File viewer
 
 1. A pane opens a file path as `code_viewer` or `media_viewer`.
 2. `CodeViewer.tsx` invokes `read_file`.
-3. `file_ops.rs` reads the file and optionally starts a watcher.
-4. External changes trigger `file_changed` and the editor reloads.
+3. `CodeViewer.tsx` invokes `watch_file` for the open file.
+4. External changes trigger `file_changed`. The editor reloads unless it has
+   unsaved edits.
 
 ### Swarm run
 

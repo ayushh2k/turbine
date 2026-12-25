@@ -25,11 +25,11 @@ If applicable, add screenshots or a screen recording to help explain the problem
 
 ## Environment
 - **OS**: [e.g. macOS 14.4, Ubuntu 24.04, Windows 11]
-- **Turbine version**: [e.g. 0.1.0 — check window title bar]
+- **Turbine version**: [e.g. 0.1.6, from the release you downloaded]
 - **Shell**: [e.g. zsh, bash, fish]
 
 ## Logs
-Paste any relevant logs from the developer console (`View → Toggle Developer Tools` in the app window).
+Paste any relevant logs from the developer console (right-click in the app window → Inspect Element).
 
 ```
 (paste logs here)

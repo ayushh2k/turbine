@@ -21,9 +21,9 @@ Thanks for your interest in contributing! Here's everything you need to get up a
 
 | Tool | Version | Install |
 |------|---------|---------|
-| Rust | stable ≥ 1.77 | [rustup.rs](https://rustup.rs) |
-| Node.js | 20+ | [nodejs.org](https://nodejs.org) |
-| pnpm | 9+ | `npm i -g pnpm` |
+| Rust | stable ≥ 1.88 | [rustup.rs](https://rustup.rs) |
+| Node.js | 24 (22.13+ also works) | [nodejs.org](https://nodejs.org) |
+| pnpm | 10 | `npm i -g pnpm@10` |
 
 **macOS:** You'll need Xcode Command Line Tools: `xcode-select --install`
 
@@ -69,14 +69,17 @@ pnpm dev
 Always run these before opening a PR:
 
 ```bash
-# 1. Rust backend tests
+# 1. Rust lints (warnings fail CI)
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# 2. Rust backend tests
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 2. TypeScript type check (must be zero errors)
-pnpm exec tsc --noEmit
+# 3. TypeScript type check (must be zero errors)
+pnpm typecheck
 
-# 3. Frontend unit tests
-pnpm exec vitest run
+# 4. Frontend unit tests
+pnpm test
 ```
 
 ---
@@ -87,18 +90,21 @@ Key directories at the repository root:
 
 ```
 src/
-  components/       React components (one .tsx + .css per component)
+  components/       React components, grouped by feature
   hooks/            Custom React hooks
   state/            Zustand stores (workspaceStore, settingsStore…) + layoutEngine
   themes/           Built-in themes (builtinThemes.ts) + themeEngine
-  types/            TypeScript interfaces (index.ts is the single source of truth)
+  types/            Shared TypeScript interfaces
   utils/            Pure utility helpers
 
 src-tauri/src/
   commands.rs       Tauri IPC commands (workspace, task, agent, settings CRUD)
   db.rs             SQLite schema init and migration
   file_ops.rs       read_file / write_file / watch_file / list_workspace_files
-  pty_manager.rs    PTY spawn / write / resize / kill
+  pty_manager.rs    PTY spawn / write / take output / resize / kill
+  swarm_engine.rs   Workflow step scheduling for swarm runs
+  updater.rs        Update check and install
+  debug_bridge.rs   Script access to the running app in debug builds only
   types.rs          Rust structs (mirror of src/types/index.ts)
   lib.rs            App setup: state init, command registration
 ```
@@ -155,7 +161,7 @@ const unlisten = await listen<Payload>('event_name', (event) => { ... });
 
 2. **Make your changes.** Keep commits focused — one logical change per commit.
 
-3. **Run the full test suite** (see [Running Tests](#running-tests)) — all three checks must pass.
+3. **Run the full test suite** (see [Running Tests](#running-tests)) — all four checks must pass.
 
 4. **Open a pull request** against `main`. Fill in the PR template.
 
@@ -176,7 +182,7 @@ const unlisten = await listen<Payload>('event_name', (event) => { ... });
 ### Rust
 
 - Run `cargo fmt` before committing
-- All public functions should have a doc comment
+- Document public functions whose purpose is not obvious from the name
 - Rust types use `snake_case`; they're mapped to TypeScript `camelCase` in the store layer
 - Errors should be returned as `Result<T, String>` from Tauri commands (Tauri serializes these)
 
